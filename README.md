@@ -225,11 +225,28 @@ AI akan memanggil `cek_referensi_spasial` dengan parameter `url_arcgis` dan meng
 
 AI akan memanggil `cek_referensi_spasial(aksi="cari_lokasi", kata_kunci="Desa Sukamaju, Bojonegoro", sistem_koordinat="TM3-49.2")`, lalu memanggil `gambar(jenis="lingkaran", ...)`.
 
-### Skenario 8: Mencari bidang tanpa NIB (mode puzzle + denah tetangga)
+### Skenario 8: Mencari bidang tanpa NIB (mode puzzle bentuk + pencocokan tetangga)
+
+Gunakan saat bidang tidak punya NIB dan Anda hanya punya ukuran sisi, sketsa bentuk, atau perkiraan luas tetangganya:
 
 > Cari bidang tanpa NIB di layer `BIDANG*` dengan panjang sisi berurutan `[12.5, 20.0, 12.4, 20.1]`, luas sekitar 250 m2, dan ada tetangga di sebelah Utara seluas sekitar 300 m2. Tampilkan juga seluruh tetangga terdekatnya.
 
-AI akan memanggil `cari_bidang_puzzle`, membersihkan titik lurus berlebih di DWG, mencocokkan bentuk meski terputar/terbalik, memetakan tetangga terdekat beserta arah mata angin, jarak tepi (`berimpit_sisi` atau `berdekatan`), dan teks/NIB di dalam tetangganya.
+Atau jika bentuknya tidak beraturan (misalnya huruf **L**) dan Anda punya daftar koordinat sudutnya:
+
+> Cari bidang di DWG yang bentuknya mirip koordinat `[[0,0],[10,0],[10,4],[4,4],[4,10],[0,10]]` meski posisinya terputar atau terbalik, lalu tampilkan denah semua tetangga terdekat dalam radius 5 meter.
+
+AI akan memanggil `cari_bidang_puzzle`, membersihkan titik lurus berlebih di DWG, menghitung sudut dalam (cembung dan cekung), mencocokkan bentuk meski terputar/terbalik, lalu mengembalikan `skor_bentuk_persen`, `rotasi_derajat`, serta daftar tetangga terdekat lengkap dengan arah mata angin, `jarak_tepi_m`, status (`berimpit_sisi` / `berdekatan`), luas, panjang sisi, dan teks di dalamnya.
+
+### Skenario 9: Menemukan bidang tanpa NIB lewat tetangganya
+
+Jika bidang target sama sekali kosong, tetapi Anda tahu NIB atau nama **tetangganya**:
+
+> Cari teks NIB `10.05.04.07.00120` di DWG, temukan bidangnya, lalu tampilkan semua bidang tetangga di sekelilingnya lengkap dengan luas, sisi, arah, dan jarak tepinya.
+
+AI akan menjalankan:
+1. `cari_teks` -> menemukan titik teks tetangga.
+2. `cari_bidang_di_titik` -> mendapatkan `handle` bidang tetangga tersebut.
+3. `cari_bidang_puzzle(handle="...")` -> memetakan seluruh bidang yang berbatasan langsung (`berimpit_sisi`) maupun di seberang jalan (`berdekatan`) di sekelilingnya, sehingga bidang tanpa NIB langsung ketemu.
 
 ---
 
