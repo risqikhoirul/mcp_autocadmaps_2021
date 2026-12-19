@@ -464,6 +464,41 @@ class UjiPuzzleDanTetangga(DenganAutoCADTiruan):
             server._pilih = asli_pilih
             server._ambil_objek = asli_ambil
 
+    def test_plot_bidang_kw4_menempel_tetangga(self):
+        # Tetangga A1: (0,0)->(20,0)->(20,10)->(0,10), sisi indeks 2 adalah (20,10)->(0,10)
+        asli_ambil = server._ambil_objek
+        server._ambil_objek = lambda _doc, h: (h.upper(), next(e for e in server._pilih(None, "LWPOLYLINE") if e.Handle == h.upper()))
+        try:
+            # Putar "cw" dari sisi atas A1 -> mengarah ke lahan kosong di Utara (y=10..25), tidak overlap
+            bebas = json.loads(
+                server.plot_bidang_kw4(
+                    panjang_sisi=[20.0, 15.0, 20.0, 15.0],
+                    handle_tetangga="A1",
+                    indeks_sisi_tetangga=2,
+                    arah_putar="cw",
+                    simpan_ke_dwg=False,
+                )
+            )
+            self.assertTrue(bebas["ok"])
+            self.assertTrue(bebas["pratinjau"])
+            self.assertAlmostEqual(bebas["luas_m2"], 300.0)
+            self.assertAlmostEqual(bebas["galat_penutup_m"], 0.0, places=4)
+            self.assertNotIn("tumpang_tindih_dengan", bebas)
+
+            # Putar "ccw" dari sisi atas A1 -> masuk ke dalam A1, harus terdeteksi tumpang tindih
+            nabrak = json.loads(
+                server.plot_bidang_kw4(
+                    panjang_sisi=[20.0, 10.0, 20.0, 10.0],
+                    handle_tetangga="A1",
+                    indeks_sisi_tetangga=2,
+                    arah_putar="ccw",
+                    simpan_ke_dwg=False,
+                )
+            )
+            self.assertIn("A1", nabrak["tumpang_tindih_dengan"])
+        finally:
+            server._ambil_objek = asli_ambil
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,8 +2,10 @@
 
 Server MCP lokal yang menghubungkan AI client (Antigravity, Claude Desktop, Cursor, dan sejenisnya) dengan **AutoCAD Map 3D 2021** yang sedang terbuka di komputer Anda.
 
-Server ini dirancang untuk membantu pekerjaan pemetaan dan validasi pertanahan:
+Server ini dirancang untuk membantu pekerjaan pemetaan, validasi pertanahan, dan **penyelesaian bidang KW4 (bidang terdaftar yang belum terpetakan di DWG)**:
 - Mencari poligon bidang tanah berdasarkan luas, titik koordinat, atau teks NIB (termasuk teks di dalam atribut blok).
+- Mencari bidang tanpa NIB ala **puzzle** (berdasarkan bentuk, panjang sisi, sudut dalam, tahan rotasi/cerminan) serta menelusuri **denah tetangga terdekat** di sekelilingnya.
+- Menghitung koordinat dan **menggambar polyline bidang KW4 baru** yang menempel rapi ke sisi tetangga atau patok awal, lengkap dengan cek tumpang tindih (*overlap*).
 - Membaca surat ukur atau sertifikat berbentuk PDF (berbasis teks) lalu mencocokkannya dengan poligon di DWG.
 - Mengonversi koordinat DWG (**TM-3 Indonesia** maupun **UTM WGS84**) ke Lintang/Bujur dan sebaliknya tanpa pustaka tambahan.
 - Mengecek wilayah administratif (Desa/Kecamatan/Kabupaten), melakukan overlay terhadap layanan geospasial publik (ESDM dan endpoint ArcGIS REST lainnya), serta membuat tautan langsung ke **BHUMI ATR/BPN**.
@@ -98,7 +100,7 @@ Lalu gunakan path lengkapnya pada bagian `"command"`, misalnya:
 }
 ```
 
-Setelah menyimpan konfigurasi, **muat ulang (restart) MCP server atau AI client** Anda. Pastikan di daftar tool sudah muncul 16 tool dari `autocad-map3d-bidang-tanah`.
+Setelah menyimpan konfigurasi, **muat ulang (restart) MCP server atau AI client** Anda. Pastikan di daftar tool sudah muncul 17 tool dari `autocad-map3d-bidang-tanah`.
 
 ---
 
@@ -127,7 +129,7 @@ Tabel zona TM-3 yang paling sering dipakai:
 
 ---
 
-## 5. Daftar Lengkap Tool (16 Tool)
+## 5. Daftar Lengkap Tool (17 Tool)
 
 ### A. Membaca dan Mencari di DWG (Aman, tidak mengubah gambar)
 
@@ -161,6 +163,7 @@ Tabel zona TM-3 yang paling sering dipakai:
 | Tool | Kegunaan |
 |---|---|
 | `gambar` | Gambar `polyline`, `garis`, `lingkaran`, atau `teks` baru di ModelSpace. |
+| `plot_bidang_kw4` | Hitung koordinat dan gambar poligon bidang KW4 baru dari ukuran sisi Surat Ukur, menempel ke sisi tetangga atau patok awal, lengkap dengan pratinjau, galat penutup, dan cek tumpang tindih. |
 | `ubah_gaya_objek` | Ubah layer dan/atau warna ACI objek (misalnya `3` hijau untuk sesuai, `1` merah untuk bermasalah). |
 | `geser_objek` | Geser objek sejauh `(dx, dy)`. Tanpa `konfirmasi=True`, hanya menampilkan pratinjau. |
 | `hapus_objek` | Hapus objek. Tanpa `konfirmasi=True`, hanya menampilkan pratinjau. |
@@ -247,6 +250,17 @@ AI akan menjalankan:
 1. `cari_teks` -> menemukan titik teks tetangga.
 2. `cari_bidang_di_titik` -> mendapatkan `handle` bidang tetangga tersebut.
 3. `cari_bidang_puzzle(handle="...")` -> memetakan seluruh bidang yang berbatasan langsung (`berimpit_sisi`) maupun di seberang jalan (`berdekatan`) di sekelilingnya, sehingga bidang tanpa NIB langsung ketemu.
+
+### Skenario 10: Memetakan bidang KW4 baru (polyline belum ada di DWG)
+
+Saat bidang belum terpetakan sama sekali (KW4), Anda bisa memetakannya lewat posisi tetangga yang sudah ada:
+
+> Bidang tetangga NIB `10.05.04.07.00120` sudah ada di DWG. Di sisi Utara bidang itu ada lahan kosong untuk KW4 berukuran `[20, 15, 20, 15]` meter. Cek apakah tidak tumpang tindih, lalu gambarkan polyline-nya di layer `KW4_BARU`.
+
+AI akan:
+1. Menemukan handle bidang tetangga lewat `cari_teks` + `cari_bidang_di_titik`.
+2. Memanggil `plot_bidang_kw4(..., simpan_ke_dwg=False)` untuk menampilkan **pratinjau** koordinat, luas, galat penutup, dan memastikan tidak menabrak bidang lain.
+3. Jika aman, memanggil `plot_bidang_kw4(..., simpan_ke_dwg=True, layer="KW4_BARU")` untuk langsung menggambar `LWPOLYLINE` tertutup yang menempel presisi ke sisi tetangga.
 
 ---
 

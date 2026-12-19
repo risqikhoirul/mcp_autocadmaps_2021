@@ -553,6 +553,81 @@ def _arah_kompas(dx: float, dy: float) -> str:
     return arah[int((sudut + 22.5) // 45) % 8]
 
 
+def _bangun_poligon_dari_sisi(
+    titik_awal: tuple[float, float],
+    arah_awal_derajat: float,
+    panjang_sisi: list[float],
+    sudut_dalam: list[float] | None = None,
+    arah_putar: Literal["ccw", "cw"] = "ccw",
+) -> tuple[list[tuple[float, float]], float]:
+    """
+    Hitung koordinat titik sudut poligon dari patok awal, arah sisi pertama (derajat
+    matematis dari +X), daftar panjang sisi, dan sudut dalam. Mengembalikan
+    (daftar_titik, galat_penutup_m).
+    """
+    n = len(panjang_sisi)
+    if n < 3:
+        raise GalatAutoCAD("panjang_sisi minimal berisi 3 sisi.")
+    if any(s <= 0 for s in panjang_sisi):
+        raise GalatAutoCAD("Setiap panjang sisi harus lebih dari 0.")
+
+    if sudut_dalam is None:
+        sudut_sudut = [(n - 2) * 180.0 / n] * n
+    else:
+        if len(sudut_dalam) != n:
+            raise GalatAutoCAD("Jumlah sudut_dalam harus sama dengan jumlah panjang_sisi.")
+        sudut_sudut = [float(s) for s in sudut_dalam]
+
+    x, y = float(titik_awal[0]), float(titik_awal[1])
+    theta = math.radians(arah_awal_derajat)
+    titik: list[tuple[float, float]] = [(x, y)]
+    tanda = 1.0 if arah_putar == "ccw" else -1.0
+
+    for i in range(n - 1):
+        x += float(panjang_sisi[i]) * math.cos(theta)
+        y += float(panjang_sisi[i]) * math.sin(theta)
+        titik.append((x, y))
+        theta += tanda * math.radians(180.0 - sudut_sudut[i + 1])
+
+    x_akhir = x + float(panjang_sisi[-1]) * math.cos(theta)
+    y_akhir = y + float(panjang_sisi[-1]) * math.sin(theta)
+    galat_penutup = math.hypot(x_akhir - titik[0][0], y_akhir - titik[0][1])
+    return (titik, galat_penutup)
+
+
+def _poligon_tumpang_tindih(
+    titik_a: list[tuple[float, float]], titik_b: list[tuple[float, float]]
+) -> bool:
+    """
+    Cek apakah dua poligon bertumpang tindih secara area (berimpit di garis batas saja
+    tidak dihitung sebagai tumpang tindih).
+    """
+    na, nb = len(titik_a), len(titik_b)
+    # Cek perpotongan segmen sejati (tidak termasuk bersentuhan di ujung/garis batas)
+    eps = 1e-4
+    for i in range(na):
+        a1, a2 = titik_a[i], titik_a[(i + 1) % na]
+        for j in range(nb):
+            b1, b2 = titik_b[j], titik_b[(j + 1) % nb]
+            o1 = _orientasi(a1[0], a1[1], a2[0], a2[1], b1[0], b1[1])
+            o2 = _orientasi(a1[0], a1[1], a2[0], a2[1], b2[0], b2[1])
+            o3 = _orientasi(b1[0], b1[1], b2[0], b2[1], a1[0], a1[1])
+            o4 = _orientasi(b1[0], b1[1], b2[0], b2[1], a2[0], a2[1])
+            if (o1 > eps and o2 < -eps or o1 < -eps and o2 > eps) and (
+                o3 > eps and o4 < -eps or o3 < -eps and o4 > eps
+            ):
+                return True
+
+    # Cek pusat dan titik tengah sisi yang masuk jauh ke dalam poligon lain
+    cx_a, cy_a = _pusat_poligon(titik_a)
+    cx_b, cy_b = _pusat_poligon(titik_b)
+    if _titik_dalam_poligon(cx_a, cy_a, titik_b, eps=-1e-3) or _titik_dalam_poligon(
+        cx_b, cy_b, titik_a, eps=-1e-3
+    ):
+        return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Teks dan angka (tanpa COM)
 # ---------------------------------------------------------------------------
@@ -2313,6 +2388,129 @@ def cari_bidang_puzzle(
                 "total_cocok_bentuk": len(terpilih),
                 "kandidat": kandidat_hasil,
             }
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=UBAH, structured_output=False)
+def plot_bidang_kw4(
+    panjang_sisi: list[float],
+    sudut_dalam: list[float] | None = None,
+    titik_awal: list[float] | None = None,
+    arah_derajat: float = 0.0,
+    handle_tetangga: str = "",
+    indeks_sisi_tetangga: int = 0,
+    arah_putar: Literal["ccw", "cw"] = "ccw",
+    cek_tumpang_tindih: bool = True,
+    simpan_ke_dwg: bool = False,
+    layer: str = "KW4_BARU",
+    warna: int | None = 2,
+    fokus: bool = True,
+) -> str:
+    """
+    Hitung koordinat dan gambarkan poligon bidang KW4 (bidang terdaftar yang belum
+    terpetakan di DWG) dari ukuran sisi Surat Ukur. Dapat menempel langsung ke salah
+    satu sisi poligon tetangga atau dimulai dari patok koordinat tertentu.
+
+    Secara default `simpan_ke_dwg=False` hanya menampilkan pratinjau koordinat, luas,
+    galat penutup, dan cek tumpang tindih. Ulangi dengan `simpan_ke_dwg=True` untuk
+    menggambarnya ke AutoCAD.
+
+    Args:
+        panjang_sisi: Panjang sisi keliling dari Surat Ukur (meter), minimal 3 sisi.
+        sudut_dalam: Opsional. Sudut dalam tiap titik (derajat). Kosong berarti siku/sama sudut.
+        titik_awal: Koordinat [x, y] patok awal jika tidak menempel ke tetangga.
+        arah_derajat: Arah sisi pertama dalam derajat (0=+X/Timur, 90=+Y/Utara) bila pakai titik_awal.
+        handle_tetangga: Opsional. Handle bidang tetangga tempat bidang KW4 menempel.
+        indeks_sisi_tetangga: Indeks sisi tetangga (mulai 0) yang menjadi sisi bersama.
+        arah_putar: "ccw" (belok kiri) atau "cw" (belok kanan) untuk memilih sisi lahan kosong.
+        cek_tumpang_tindih: True untuk mengecek tabrakan dengan bidang lain di DWG.
+        simpan_ke_dwg: True untuk benar-benar menggambar LWPOLYLINE tertutup ke ModelSpace.
+        layer: Layer tujuan di AutoCAD (default "KW4_BARU").
+        warna: Kode warna ACI (default 2 = kuning).
+        fokus: True untuk zoom dan menampilkan jendela AutoCAD saat menyimpan.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        _cek_warna(warna)
+        with sesi_autocad() as (acad, doc):
+            semua_poligon = _muat_poligon(doc) if (handle_tetangga.strip() or cek_tumpang_tindih) else []
+            patok: tuple[float, float]
+            arah: float
+
+            if handle_tetangga.strip():
+                h_t, _ = _ambil_objek(doc, handle_tetangga)
+                tetangga = next((p for p in semua_poligon if p.h.upper() == h_t), None)
+                if tetangga is None:
+                    raise GalatAutoCAD(f"Poligon tetangga '{h_t}' tidak ditemukan.")
+                n_t = len(tetangga.titik)
+                idx = indeks_sisi_tetangga % n_t
+                p1 = tetangga.titik[idx]
+                p2 = tetangga.titik[(idx + 1) % n_t]
+                patok = p1
+                arah = math.degrees(math.atan2(p2[1] - p1[1], p2[0] - p1[0]))
+            elif titik_awal and len(titik_awal) >= 2:
+                patok = (float(titik_awal[0]), float(titik_awal[1]))
+                arah = float(arah_derajat)
+            else:
+                raise GalatAutoCAD("Isi `handle_tetangga` atau `titik_awal` [x, y].")
+
+            titik_baru, galat_penutup = _bangun_poligon_dari_sisi(
+                patok, arah, panjang_sisi, sudut_dalam=sudut_dalam, arah_putar=arah_putar
+            )
+            luas_baru = _luas_shoelace(titik_baru)
+
+            tumpang_tindih: list[str] = []
+            if cek_tumpang_tindih:
+                xs = [p[0] for p in titik_baru]
+                ys = [p[1] for p in titik_baru]
+                bx1, by1, bx2, by2 = min(xs), min(ys), max(xs), max(ys)
+                for p in semua_poligon:
+                    px1, py1, px2, py2 = p.kotak
+                    if px2 < bx1 or px1 > bx2 or py2 < by1 or py1 > by2:
+                        continue
+                    if _poligon_tumpang_tindih(titik_baru, p.titik):
+                        tumpang_tindih.append(p.h)
+
+            hasil: dict[str, Any] = {
+                "ok": True,
+                "pratinjau": not simpan_ke_dwg,
+                "luas_m2": _r(luas_baru, 2),
+                "galat_penutup_m": _r(galat_penutup, 4),
+                "koordinat": [[_r(px), _r(py)] for px, py in titik_baru],
+                "tumpang_tindih_dengan": tumpang_tindih,
+            }
+
+            if not simpan_ke_dwg:
+                hasil["pesan"] = (
+                    "Pratinjau KW4 siap. Ulangi dengan simpan_ke_dwg=True untuk menggambar ke AutoCAD."
+                    if not tumpang_tindih
+                    else "Terdeteksi tumpang tindih dengan bidang lain; coba ubah arah_putar atau indeks_sisi_tetangga."
+                )
+                return hasil
+
+            datar = [float(v) for px, py in titik_baru for v in (px, py)]
+            with tanda_undo(doc):
+                ent = doc.ModelSpace.AddLightWeightPolyline(
+                    win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, datar)
+                )
+                try:
+                    ent.Closed = True
+                except AttributeError:
+                    ent.AddVertex(
+                        len(titik_baru),
+                        win32com.client.VARIANT(
+                            pythoncom.VT_ARRAY | pythoncom.VT_R8, [titik_baru[0][0], titik_baru[0][1]]
+                        ),
+                    )
+                _atur_gaya(doc, ent, layer, warna)
+                ent.Update()
+                h_baru = ent.Handle
+            if fokus:
+                _zoom_ke(acad, doc, ent, h_baru, pilih=True, fokus=True)
+            hasil["h"] = h_baru
+            hasil["layer"] = ent.Layer
+            return hasil
 
     return _jalankan(_eksekusi)
 
