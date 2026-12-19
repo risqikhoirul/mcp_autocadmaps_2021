@@ -391,5 +391,79 @@ class UjiKoordinatDanReferensi(DenganAutoCADTiruan):
             server._http_json = asli_http
 
 
+class UjiPuzzleDanTetangga(DenganAutoCADTiruan):
+    def test_hapus_titik_segaris(self):
+        # Persegi panjang 10x5 dengan 1 titik ekstra di tengah sisi bawah
+        kotak_kotor = [(0, 0), (5, 0), (10, 0), (10, 5), (0, 5)]
+        rapi = server._hapus_titik_segaris(kotak_kotor)
+        self.assertEqual(len(rapi), 4)
+
+    def test_sudut_dalam_bentuk_l(self):
+        bentuk_l = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+        sudut = server._sudut_dalam_poligon(bentuk_l)
+        self.assertEqual(sudut, [90.0, 90.0, 90.0, 270.0, 90.0, 90.0])
+
+    def test_jarak_poligon_dan_arah(self):
+        a = [(0, 0), (10, 0), (10, 10), (0, 10)]
+        b_nempel = [(10, 0), (20, 0), (20, 10), (10, 10)]
+        c_seberang = [(0, 14), (10, 14), (10, 24), (0, 24)]
+        self.assertEqual(server._jarak_poligon(a, b_nempel), 0.0)
+        self.assertAlmostEqual(server._jarak_poligon(a, c_seberang), 4.0)
+        self.assertEqual(server._arah_kompas(0, 15), "Utara")
+        self.assertEqual(server._arah_kompas(15, 0), "Timur")
+
+    def test_cari_bidang_puzzle_rotasi_dan_tetangga(self):
+        # Bentuk L diputar 90 derajat & digeser ke (100, 100), ditambah 2 tetangga
+        l_asal = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+        l_putar = [(100 - y, 100 + x) for x, y in l_asal]
+        # Geser titik awal 2 posisi agar menguji pergeseran siklik
+        l_putar_geser = l_putar[2:] + l_putar[:2]
+
+        tetangga_utara = [(90, 112), (100, 112), (100, 122), (90, 122)]  # luas 100, jarak 2m di Utara
+        tetangga_timur = [(100, 100), (115, 100), (115, 110), (100, 110)]  # luas 150, nempel di Timur
+
+        asli_pilih = server._pilih
+        entitas_uji = [
+            PolylineTiruan("P1", l_putar_geser),
+            PolylineTiruan("N1", tetangga_utara),
+            PolylineTiruan("E1", tetangga_timur),
+            TeksTiruan("TN1", "NIB 99887766", 95, 117),
+        ]
+
+        def _pilih_uji(_doc, tipe_dxf, layer="", kotak=None):
+            tipe = set(tipe_dxf.split(","))
+            peta = {"AcDbPolyline": "LWPOLYLINE", "AcDbText": "TEXT", "AcDbBlockReference": "INSERT"}
+            return [e for e in entitas_uji if peta[e.ObjectName] in tipe]
+
+        asli_ambil = server._ambil_objek
+        server._pilih = _pilih_uji
+        server._ambil_objek = lambda _doc, h: (h.upper(), next(e for e in entitas_uji if e.Handle == h.upper()))
+        try:
+            hasil = json.loads(
+                server.cari_bidang_puzzle(
+                    titik=l_asal,
+                    radius_tetangga=5.0,
+                    tetangga_harapan=[{"arah": "Utara", "luas": 100}],
+                    zoom=False,
+                )
+            )
+            self.assertTrue(hasil["ok"])
+            self.assertEqual(hasil["kandidat"][0]["h"], "P1")
+            self.assertGreaterEqual(hasil["kandidat"][0]["skor_bentuk_persen"], 99.0)
+            self.assertEqual(hasil["kandidat"][0]["total_tetangga"], 2)
+            self.assertEqual(hasil["kandidat"][0]["cek_tetangga_harapan"]["cocok"], 1)
+
+            # Cek mode inspeksi tetangga langsung via handle
+            inspeksi = json.loads(server.cari_bidang_puzzle(handle="P1", radius_tetangga=5.0, zoom=False))
+            self.assertEqual(inspeksi["mode"], "inspeksi_tetangga")
+            nempel = next(t for t in inspeksi["bidang"]["tetangga"] if t["h"] == "E1")
+            self.assertEqual(nempel["hubungan"], "berimpit_sisi")
+            utara = next(t for t in inspeksi["bidang"]["tetangga"] if t["h"] == "N1")
+            self.assertEqual(utara["teks_di_dalam"][0]["teks"], "NIB 99887766")
+        finally:
+            server._pilih = asli_pilih
+            server._ambil_objek = asli_ambil
+
+
 if __name__ == "__main__":
     unittest.main()

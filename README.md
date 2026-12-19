@@ -98,7 +98,7 @@ Lalu gunakan path lengkapnya pada bagian `"command"`, misalnya:
 }
 ```
 
-Setelah menyimpan konfigurasi, **muat ulang (restart) MCP server atau AI client** Anda. Pastikan di daftar tool sudah muncul 15 tool dari `autocad-map3d-bidang-tanah`.
+Setelah menyimpan konfigurasi, **muat ulang (restart) MCP server atau AI client** Anda. Pastikan di daftar tool sudah muncul 16 tool dari `autocad-map3d-bidang-tanah`.
 
 ---
 
@@ -127,7 +127,7 @@ Tabel zona TM-3 yang paling sering dipakai:
 
 ---
 
-## 5. Daftar Lengkap Tool (15 Tool)
+## 5. Daftar Lengkap Tool (16 Tool)
 
 ### A. Membaca dan Mencari di DWG (Aman, tidak mengubah gambar)
 
@@ -135,6 +135,7 @@ Tabel zona TM-3 yang paling sering dipakai:
 |---|---|
 | `info_gambar` | Cek koneksi ke AutoCAD, nama file DWG aktif, dan jumlah layer. Daftar layer dikirim hanya bila `tampilkan_layer=True` atau `saring_layer` diisi. |
 | `cari_bidang_luas` | Cari poligon tertutup yang luasnya mendekati `luas_target` (dalam toleransi persen), diurutkan dari selisih terkecil. |
+| `cari_bidang_puzzle` | Cari bidang berdasarkan bentuk geometris seperti puzzle (tahan rotasi, titik awal berbeda, dan cerminan) meskipun tanpa NIB, sekaligus memetakan denah tetangga terdekat (arah, jarak tepi, luas, sisi, dan teks di dalamnya). |
 | `cari_bidang_di_titik` | Cari poligon tertutup yang memuat titik `(x, y)`, diurutkan dari luas terkecil (bidang terdalam). |
 | `cari_teks` | Cari `TEXT`, `MTEXT`, dan **atribut blok (`INSERT`)** berdasarkan kata kunci atau nomor (NIB/Nomor Hak). Pencocokan nomor mengabaikan pemisah `.` `/` `-`. |
 | `teks_sekitar` | Tampilkan teks dan atribut blok dalam radius tertentu dari titik `(x, y)`, diurutkan dari yang terdekat. |
@@ -223,6 +224,12 @@ AI akan memanggil `cek_referensi_spasial` dengan parameter `url_arcgis` dan meng
 > Cari koordinat Desa Sukamaju, Bojonegoro dalam sistem `TM3-49.2`, lalu gambarkan lingkaran radius 10 meter di titik itu pada layer `PENANDA`.
 
 AI akan memanggil `cek_referensi_spasial(aksi="cari_lokasi", kata_kunci="Desa Sukamaju, Bojonegoro", sistem_koordinat="TM3-49.2")`, lalu memanggil `gambar(jenis="lingkaran", ...)`.
+
+### Skenario 8: Mencari bidang tanpa NIB (mode puzzle + denah tetangga)
+
+> Cari bidang tanpa NIB di layer `BIDANG*` dengan panjang sisi berurutan `[12.5, 20.0, 12.4, 20.1]`, luas sekitar 250 m2, dan ada tetangga di sebelah Utara seluas sekitar 300 m2. Tampilkan juga seluruh tetangga terdekatnya.
+
+AI akan memanggil `cari_bidang_puzzle`, membersihkan titik lurus berlebih di DWG, mencocokkan bentuk meski terputar/terbalik, memetakan tetangga terdekat beserta arah mata angin, jarak tepi (`berimpit_sisi` atau `berdekatan`), dan teks/NIB di dalam tetangganya.
 
 ---
 

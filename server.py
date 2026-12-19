@@ -338,6 +338,221 @@ def _cocokkan_sisi(harapan: list[float], aktual: list[float], toleransi: float) 
     return hasil
 
 
+def _hapus_titik_segaris(titik: list[tuple[float, float]], toleransi_derajat: float = 2.0) -> list[tuple[float, float]]:
+    """
+    Hapus titik tengah yang hampir segaris lurus dengan dua titik tetangganya,
+    supaya poligon DWG yang punya vertex ekstra di sisi lurus tetap cocok dengan surat ukur.
+    """
+    hasil = list(titik)
+    berubah = True
+    while berubah and len(hasil) > 3:
+        berubah = False
+        baru: list[tuple[float, float]] = []
+        n = len(hasil)
+        for i in range(n):
+            p_prev = hasil[(i - 1) % n]
+            p_cur = hasil[i]
+            p_next = hasil[(i + 1) % n]
+            v1x, v1y = p_prev[0] - p_cur[0], p_prev[1] - p_cur[1]
+            v2x, v2y = p_next[0] - p_cur[0], p_next[1] - p_cur[1]
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 < 1e-9 or l2 < 1e-9:
+                berubah = True
+                continue
+            kos = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+            sudut = math.degrees(math.acos(kos))
+            if abs(180.0 - sudut) <= toleransi_derajat:
+                berubah = True
+                continue
+            baru.append(p_cur)
+        if len(baru) >= 3:
+            hasil = baru
+        else:
+            break
+    return hasil
+
+
+def _sudut_dalam_poligon(titik: list[tuple[float, float]]) -> list[float]:
+    """
+    Hitung sudut dalam (0-360 derajat) di setiap vertex poligon tertutup.
+    Sudut < 180 berarti cembung; > 180 berarti cekung (misalnya lekukan huruf L).
+    """
+    n = len(titik)
+    if n < 3:
+        return []
+    luas2 = sum(
+        titik[i][0] * titik[(i + 1) % n][1] - titik[(i + 1) % n][0] * titik[i][1]
+        for i in range(n)
+    )
+    ccw = luas2 >= 0
+    sudut: list[float] = []
+    for i in range(n):
+        p_prev = titik[(i - 1) % n]
+        p_cur = titik[i]
+        p_next = titik[(i + 1) % n]
+        # Vektor ke prev dan ke next
+        ux, uy = p_prev[0] - p_cur[0], p_prev[1] - p_cur[1]
+        vx, vy = p_next[0] - p_cur[0], p_next[1] - p_cur[1]
+        lu, lv = math.hypot(ux, uy), math.hypot(vx, vy)
+        if lu < 1e-9 or lv < 1e-9:
+            sudut.append(180.0)
+            continue
+        kos = max(-1.0, min(1.0, (ux * vx + uy * vy) / (lu * lv)))
+        a = math.degrees(math.acos(kos))
+        # Cross product (prev - cur) x (next - cur): untuk CCW, belok kiri (cekung) jika cross > 0
+        silang = ux * vy - uy * vx
+        cekung = (silang > 0) if ccw else (silang < 0)
+        sudut.append(round(360.0 - a if cekung else a, 2))
+    return sudut
+
+
+def _rotasi_sisi_deg(
+    titik_target: list[tuple[float, float]],
+    titik_kand: list[tuple[float, float]],
+    geser: int,
+    terbalik: bool,
+) -> float:
+    """Estimasi sudut putar (derajat) dari poligon target ke poligon kandidat."""
+    n = len(titik_target)
+    t_sisi = (titik_target[1][0] - titik_target[0][0], titik_target[1][1] - titik_target[0][1])
+    k_urut = list(reversed(titik_kand)) if terbalik else titik_kand
+    p0 = k_urut[geser % n]
+    p1 = k_urut[(geser + 1) % n]
+    k_sisi = (p1[0] - p0[0], p1[1] - p0[1])
+    selisih = math.degrees(math.atan2(k_sisi[1], k_sisi[0]) - math.atan2(t_sisi[1], t_sisi[0]))
+    return round(selisih % 360.0, 1)
+
+
+def _cocokkan_bentuk(
+    sisi_target: list[float],
+    sudut_target: list[float] | None,
+    luas_target: float | None,
+    sisi_kand: list[float],
+    sudut_kand: list[float],
+    luas_kand: float,
+    izinkan_cermin: bool = True,
+    titik_target: list[tuple[float, float]] | None = None,
+    titik_kand: list[tuple[float, float]] | None = None,
+) -> tuple[float, dict[str, Any]]:
+    """
+    Hitung skor kemiripan bentuk (0-100) yang tahan terhadap rotasi, titik awal
+    berbeda (pergeseran siklik), dan urutan balik/cerminan.
+    """
+    n = len(sisi_target)
+    if n != len(sisi_kand) or n < 3:
+        return (0.0, {"alasan": "jumlah_sudut_berbeda"})
+
+    arah_list: list[tuple[bool, list[float], list[float]]] = [(False, sisi_kand, sudut_kand)]
+    if izinkan_cermin:
+        # Membalik urutan poligon membalik urutan sisi dan sudut (cermin / CW vs CCW).
+        arah_list.append((True, list(reversed(sisi_kand)), list(reversed(sudut_kand))))
+
+    terbaik: dict[str, Any] | None = None
+    for terbalik, s_k, sd_k in arah_list:
+        for geser in range(n):
+            s_geser = s_k[geser:] + s_k[:geser]
+            selisih_sisi = [abs(a - b) for a, b in zip(sisi_target, s_geser)]
+            galat_sisi_rel = sum(
+                abs(a - b) / max(a, b, 1.0) for a, b in zip(sisi_target, s_geser)
+            ) / n
+
+            galat_sudut_rel = 0.0
+            maks_sudut = None
+            if sudut_target is not None and len(sudut_target) == n:
+                # Jika arah poligon dibalik, sudut di vertex i berkorespondensi dengan posisi terbalik
+                sd_geser = sd_k[geser:] + sd_k[:geser]
+                selisih_sd = [abs(a - b) for a, b in zip(sudut_target, sd_geser)]
+                maks_sudut = max(selisih_sd)
+                galat_sudut_rel = sum(d / 180.0 for d in selisih_sd) / n
+
+            galat_luas_rel = 0.0
+            if luas_target and luas_target > 0:
+                galat_luas_rel = abs(luas_kand - luas_target) / luas_target
+
+            bobot_total = 0.55 * galat_sisi_rel + (0.35 * galat_sudut_rel if sudut_target else 0.0) + (
+                0.25 * galat_luas_rel if luas_target else 0.0
+            )
+            pembagi = 0.55 + (0.35 if sudut_target else 0.0) + (0.25 if luas_target else 0.0)
+            skor = max(0.0, round(100.0 * (1.0 - bobot_total / pembagi), 2))
+
+            if terbaik is None or skor > terbaik["skor"]:
+                terbaik = {
+                    "skor": skor,
+                    "terbalik": terbalik,
+                    "geser_awal": geser,
+                    "maks_selisih_sisi": round(max(selisih_sisi), 3),
+                    "maks_selisih_sudut": round(maks_sudut, 2) if maks_sudut is not None else None,
+                    "sisi_terurut": [round(v, 2) for v in s_geser],
+                }
+
+    assert terbaik is not None
+    if titik_target and titik_kand and len(titik_target) == len(titik_kand):
+        terbaik["rotasi_derajat"] = _rotasi_sisi_deg(
+            titik_target, titik_kand, terbaik["geser_awal"], terbaik["terbalik"]
+        )
+    return (terbaik["skor"], terbaik)
+
+
+def _jarak_titik_ke_segmen(
+    px: float, py: float, x1: float, y1: float, x2: float, y2: float
+) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    panjang2 = dx * dx + dy * dy
+    if panjang2 < 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / panjang2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _orientasi(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _segmen_berpotongan(
+    a1: tuple[float, float], a2: tuple[float, float], b1: tuple[float, float], b2: tuple[float, float]
+) -> bool:
+    o1 = _orientasi(a1[0], a1[1], a2[0], a2[1], b1[0], b1[1])
+    o2 = _orientasi(a1[0], a1[1], a2[0], a2[1], b2[0], b2[1])
+    o3 = _orientasi(b1[0], b1[1], b2[0], b2[1], a1[0], a1[1])
+    o4 = _orientasi(b1[0], b1[1], b2[0], b2[1], a2[0], a2[1])
+    if (o1 > 0) != (o2 > 0) and (o3 > 0) != (o4 > 0):
+        return True
+    eps = 1e-9
+    return (
+        abs(o1) <= eps and min(a1[0], a2[0]) - eps <= b1[0] <= max(a1[0], a2[0]) + eps and min(a1[1], a2[1]) - eps <= b1[1] <= max(a1[1], a2[1]) + eps
+    ) or (
+        abs(o2) <= eps and min(a1[0], a2[0]) - eps <= b2[0] <= max(a1[0], a2[0]) + eps and min(a1[1], a2[1]) - eps <= b2[1] <= max(a1[1], a2[1]) + eps
+    )
+
+
+def _jarak_poligon(titik_a: list[tuple[float, float]], titik_b: list[tuple[float, float]]) -> float:
+    """Jarak tepi terpendek antar dua poligon tertutup (0.0 jika bersinggungan/overlap)."""
+    na, nb = len(titik_a), len(titik_b)
+    terdekat = float("inf")
+    for i in range(na):
+        a1, a2 = titik_a[i], titik_a[(i + 1) % na]
+        for j in range(nb):
+            b1, b2 = titik_b[j], titik_b[(j + 1) % nb]
+            if _segmen_berpotongan(a1, a2, b1, b2):
+                return 0.0
+            d = min(
+                _jarak_titik_ke_segmen(a1[0], a1[1], b1[0], b1[1], b2[0], b2[1]),
+                _jarak_titik_ke_segmen(a2[0], a2[1], b1[0], b1[1], b2[0], b2[1]),
+                _jarak_titik_ke_segmen(b1[0], b1[1], a1[0], a1[1], a2[0], a2[1]),
+                _jarak_titik_ke_segmen(b2[0], b2[1], a1[0], a1[1], a2[0], a2[1]),
+            )
+            if d < terdekat:
+                terdekat = d
+    return terdekat
+
+
+def _arah_kompas(dx: float, dy: float) -> str:
+    """Arah mata angin dari (dx, dy) dengan Utara = +Y dan Timur = +X."""
+    sudut = math.degrees(math.atan2(dx, dy)) % 360.0
+    arah = ("Utara", "Timur Laut", "Timur", "Tenggara", "Selatan", "Barat Daya", "Barat", "Barat Laut")
+    return arah[int((sudut + 22.5) // 45) % 8]
+
+
 # ---------------------------------------------------------------------------
 # Teks dan angka (tanpa COM)
 # ---------------------------------------------------------------------------
@@ -1807,6 +2022,297 @@ def cek_referensi_spasial(
             "arcgis_kustom": hasil_cek.get("arcgis_kustom"),
             "tautan": _tautan_peta(t_lat, t_lon),
         }
+
+    return _jalankan(_eksekusi)
+
+
+# ---------------------------------------------------------------------------
+# Pencocokan bentuk (puzzle) & analisis tetangga terdekat
+# ---------------------------------------------------------------------------
+
+
+def _analisis_tetangga(
+    target: Poligon,
+    semua_poligon: list[Poligon],
+    semua_teks: list[dict[str, Any]],
+    radius_tetangga: float,
+    batas_tetangga: int,
+) -> dict[str, Any]:
+    """
+    Cari semua poligon tetangga di sekitar `target` beserta arah mata angin,
+    jarak tepi, panjang sisi, luas, dan teks/NIB yang ada di dalam masing-masing tetangga.
+    """
+    tx1, ty1, tx2, ty2 = target.kotak
+    cx_t, cy_t = _pusat_poligon(target.titik)
+
+    tetangga_ditemukan: list[tuple[float, dict[str, Any]]] = []
+    for p in semua_poligon:
+        if p.h == target.h:
+            continue
+        px1, py1, px2, py2 = p.kotak
+        # Saring cepat dengan kotak batas + radius_tetangga
+        if (
+            px2 < tx1 - radius_tetangga
+            or px1 > tx2 + radius_tetangga
+            or py2 < ty1 - radius_tetangga
+            or py1 > ty2 + radius_tetangga
+        ):
+            continue
+        jarak = _jarak_poligon(target.titik, p.titik)
+        if jarak > radius_tetangga:
+            continue
+
+        cx_p, cy_p = _pusat_poligon(p.titik)
+        teks_dalam = [
+            {"h": t["h"], "teks": t["teks"], "jenis": t["jenis"], "tag": t.get("tag")}
+            for t in semua_teks
+            if p.memuat(t["x"], t["y"])
+        ]
+        info_p: dict[str, Any] = {
+            "h": p.h,
+            "layer": p.layer,
+            "luas": _r(p.luas, 2),
+            "arah": _arah_kompas(cx_p - cx_t, cy_p - cy_t),
+            "jarak_tepi_m": _r(jarak, 2),
+            "hubungan": "berimpit_sisi" if jarak <= 0.5 else "berdekatan",
+            "titik": len(p.titik),
+            "sisi": _panjang_sisi(p.titik),
+            "pusat": [_r(cx_p), _r(cy_p)],
+            "teks_di_dalam": teks_dalam[:5],
+        }
+        tetangga_ditemukan.append((jarak, info_p))
+
+    tetangga_ditemukan.sort(key=lambda item: (item[0], -item[1]["luas"]))
+
+    # Teks di luar poligon sekitar bidang (mis. nama jalan, sungai, gang)
+    teks_luar: list[tuple[float, dict[str, Any]]] = []
+    for t in semua_teks:
+        if (
+            tx1 - radius_tetangga - 10 <= t["x"] <= tx2 + radius_tetangga + 10
+            and ty1 - radius_tetangga - 10 <= t["y"] <= ty2 + radius_tetangga + 10
+        ):
+            if target.memuat(t["x"], t["y"]):
+                continue
+            d = math.hypot(t["x"] - cx_t, t["y"] - cy_t)
+            teks_luar.append((d, _teks_keluaran(t, d)))
+    teks_luar.sort(key=lambda item: item[0])
+
+    return {
+        "total_tetangga": len(tetangga_ditemukan),
+        "tetangga": [item[1] for item in tetangga_ditemukan[:batas_tetangga]],
+        "teks_sekitar": [item[1] for item in teks_luar[:10]],
+    }
+
+
+def _skor_tetangga_harapan(
+    tetangga_aktual: list[dict[str, Any]],
+    tetangga_harapan: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Cocokkan daftar tetangga harapan (mis. [{"arah": "Utara", "luas": 300}])
+    terhadap tetangga aktual yang ditemukan di DWG.
+    """
+    sisa = list(tetangga_aktual)
+    cocok_list: list[dict[str, Any]] = []
+    jumlah_cocok = 0
+
+    for h in tetangga_harapan:
+        h_arah = str(h.get("arah", "")).strip().casefold()
+        h_luas = float(h.get("luas", 0) or 0)
+        h_tol = float(h.get("toleransi_persen", 15.0) or 15.0)
+
+        kandidat_idx: int | None = None
+        skor_terbaik = -1.0
+        for idx, t in enumerate(sisa):
+            if h_arah and t["arah"].casefold() != h_arah:
+                continue
+            if h_luas > 0:
+                selisih_p = abs(t["luas"] - h_luas) / h_luas * 100.0
+                if selisih_p > h_tol:
+                    continue
+                skor_item = 100.0 - selisih_p
+            else:
+                skor_item = 100.0
+            if skor_item > skor_terbaik:
+                skor_terbaik = skor_item
+                kandidat_idx = idx
+
+        if kandidat_idx is not None:
+            t_cocok = sisa.pop(kandidat_idx)
+            jumlah_cocok += 1
+            cocok_list.append({"harapan": h, "cocok_handle": t_cocok["h"], "luas_aktual": t_cocok["luas"], "arah_aktual": t_cocok["arah"]})
+        else:
+            cocok_list.append({"harapan": h, "cocok_handle": None})
+
+    skor_persen = round(jumlah_cocok / len(tetangga_harapan) * 100.0, 1) if tetangga_harapan else 100.0
+    return {"skor_tetangga_persen": skor_persen, "cocok": jumlah_cocok, "total_harapan": len(tetangga_harapan), "rincian": cocok_list}
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def cari_bidang_puzzle(
+    titik: list[list[float]] | None = None,
+    panjang_sisi: list[float] | None = None,
+    sudut_dalam: list[float] | None = None,
+    luas_target: float = 0.0,
+    toleransi_luas_persen: float = 15.0,
+    handle: str = "",
+    layer_bidang: str = "",
+    radius_tetangga: float = 5.0,
+    batas_kandidat: int = 5,
+    batas_tetangga: int = 12,
+    izinkan_cermin: bool = True,
+    sertakan_tetangga: bool = True,
+    tetangga_harapan: list[dict[str, Any]] | None = None,
+    zoom: bool = True,
+) -> str:
+    """
+    Cari bidang tanah berdasarkan bentuk geometrisnya seperti puzzle (tahan rotasi,
+    titik awal berbeda, dan arah balik), meski tanpa NIB. Juga memetakan denah
+    tetangga terdekat secara rinci (arah, jarak tepi, luas, sisi, dan teks di dalamnya).
+
+    Cara pakai:
+    - Mode puzzle koordinat: isi `titik` [[x1,y1],[x2,y2],...] dari sketsa/DWG lain.
+    - Mode puzzle ukuran: isi `panjang_sisi` (berurutan keliling) dan opsional `sudut_dalam` / `luas_target`.
+    - Mode inspeksi tetangga langsung: isi `handle` bidang untuk melihat bentuk & seluruh tetangganya.
+
+    Args:
+        titik: Daftar koordinat [[x, y], ...] bentuk bidang yang dicari.
+        panjang_sisi: Daftar panjang sisi berurutan keliling (meter).
+        sudut_dalam: Opsional. Daftar sudut dalam tiap sudut (derajat, 0-360).
+        luas_target: Opsional. Luas target (m2); dihitung otomatis bila `titik` diisi.
+        toleransi_luas_persen: Batas toleransi luas kandidat saat penyaringan awal.
+        handle: Isi handle bila hanya ingin menganalisis bentuk & tetangga bidang tertentu.
+        layer_bidang: Filter layer poligon, mendukung wildcard AutoCAD.
+        radius_tetangga: Jarak maksimum dari tepi bidang untuk mencari tetangga (meter).
+        batas_kandidat: Jumlah kandidat terbaik yang dikembalikan.
+        batas_tetangga: Jumlah maksimum tetangga per kandidat.
+        izinkan_cermin: True agar bentuk terbalik/tercermin tetap dicocokkan.
+        sertakan_tetangga: True untuk menyertakan analisis denah tetangga terdekat.
+        tetangga_harapan: Opsional. Daftar tetangga dari denah untuk mempersempit hasil,
+            contoh [{"arah": "Utara", "luas": 300, "toleransi_persen": 15}].
+        zoom: True untuk zoom ke kandidat terbaik.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (acad, doc):
+            semua_poligon = _muat_poligon(doc, layer_bidang)
+            semua_teks = _kumpulkan_teks(doc) if sertakan_tetangga else []
+
+            # Mode 1: Analisis detail & tetangga untuk handle tertentu
+            if handle.strip():
+                h_bersih, _ = _ambil_objek(doc, handle)
+                target_p = next((p for p in semua_poligon if p.h.upper() == h_bersih), None)
+                if target_p is None:
+                    raise GalatAutoCAD(f"Poligon tertutup dengan handle '{h_bersih}' tidak ditemukan.")
+                titik_rapi = _hapus_titik_segaris(target_p.titik)
+                info_bidang: dict[str, Any] = {
+                    **target_p.ringkas(detail=True),
+                    "sudut_disederhanakan": len(titik_rapi),
+                    "sisi_rapi": _panjang_sisi(titik_rapi),
+                    "sudut_dalam": _sudut_dalam_poligon(titik_rapi),
+                    "teks_di_dalam": [
+                        {"h": t["h"], "teks": t["teks"], "jenis": t["jenis"], "tag": t.get("tag")}
+                        for t in semua_teks
+                        if target_p.memuat(t["x"], t["y"])
+                    ][:5],
+                }
+                if sertakan_tetangga:
+                    info_bidang.update(
+                        _analisis_tetangga(target_p, semua_poligon, semua_teks, radius_tetangga, batas_tetangga)
+                    )
+                if zoom:
+                    _, ent = _ambil_objek(doc, h_bersih)
+                    _zoom_ke(acad, doc, ent, h_bersih, pilih=True, fokus=True)
+                return {"ok": True, "mode": "inspeksi_tetangga", "bidang": info_bidang}
+
+            # Mode 2: Pencarian bentuk puzzle
+            titik_target_rapi: list[tuple[float, float]] | None = None
+            sisi_target: list[float] | None = None
+            sudut_target: list[float] | None = list(sudut_dalam) if sudut_dalam else None
+            luas_acuan: float | None = float(luas_target) if luas_target > 0 else None
+
+            if titik:
+                if len(titik) < 3 or any(len(t) < 2 for t in titik):
+                    raise GalatAutoCAD("titik minimal berisi 3 koordinat [x, y].")
+                titik_target_rapi = _hapus_titik_segaris([(float(t[0]), float(t[1])) for t in titik])
+                sisi_target = _panjang_sisi(titik_target_rapi)
+                if sudut_target is None:
+                    sudut_target = _sudut_dalam_poligon(titik_target_rapi)
+                if luas_acuan is None:
+                    luas_acuan = _luas_shoelace(titik_target_rapi)
+            elif panjang_sisi:
+                if len(panjang_sisi) < 3:
+                    raise GalatAutoCAD("panjang_sisi minimal berisi 3 sisi.")
+                sisi_target = [float(s) for s in panjang_sisi]
+            else:
+                raise GalatAutoCAD("Isi `titik`, `panjang_sisi`, atau `handle`.")
+
+            n_target = len(sisi_target)
+            terpilih: list[tuple[float, Poligon, dict[str, Any]]] = []
+            for p in semua_poligon:
+                if luas_acuan and luas_acuan > 0:
+                    if abs(p.luas - luas_acuan) / luas_acuan * 100.0 > toleransi_luas_persen:
+                        continue
+                titik_kand = _hapus_titik_segaris(p.titik)
+                if len(titik_kand) != n_target:
+                    continue
+                sisi_kand = _panjang_sisi(titik_kand)
+                sudut_kand = _sudut_dalam_poligon(titik_kand)
+                skor, detail_bentuk = _cocokkan_bentuk(
+                    sisi_target,
+                    sudut_target,
+                    luas_acuan,
+                    sisi_kand,
+                    sudut_kand,
+                    p.luas,
+                    izinkan_cermin=izinkan_cermin,
+                    titik_target=titik_target_rapi,
+                    titik_kand=titik_kand,
+                )
+                terpilih.append((skor, p, {**detail_bentuk, "sudut_dalam": sudut_kand}))
+
+            terpilih.sort(key=lambda item: item[0], reverse=True)
+            kandidat_hasil: list[dict[str, Any]] = []
+
+            # Ambil lebih banyak dulu bila ada filter tetangga_harapan supaya peringkatnya akurat
+            kolam = terpilih[: max(batas_kandidat * 3, batas_kandidat)] if tetangga_harapan else terpilih[:batas_kandidat]
+            for skor, p, detail_bentuk in kolam:
+                item: dict[str, Any] = {
+                    **p.ringkas(detail=True),
+                    "skor_bentuk_persen": skor,
+                    "detail_bentuk": detail_bentuk,
+                    "teks_di_dalam": [
+                        {"h": t["h"], "teks": t["teks"], "jenis": t["jenis"], "tag": t.get("tag")}
+                        for t in semua_teks
+                        if p.memuat(t["x"], t["y"])
+                    ][:5],
+                }
+                if luas_acuan and luas_acuan > 0:
+                    item["selisih_luas_persen"] = _r(abs(p.luas - luas_acuan) / luas_acuan * 100.0, 2)
+                if sertakan_tetangga:
+                    item.update(_analisis_tetangga(p, semua_poligon, semua_teks, radius_tetangga, batas_tetangga))
+                    if tetangga_harapan:
+                        cek_t = _skor_tetangga_harapan(item["tetangga"], tetangga_harapan)
+                        item["cek_tetangga_harapan"] = cek_t
+                        item["skor_gabungan_persen"] = round(0.65 * skor + 0.35 * cek_t["skor_tetangga_persen"], 2)
+                kandidat_hasil.append(item)
+
+            if tetangga_harapan:
+                kandidat_hasil.sort(key=lambda x: x.get("skor_gabungan_persen", x["skor_bentuk_persen"]), reverse=True)
+            kandidat_hasil = kandidat_hasil[:batas_kandidat]
+
+            if zoom and kandidat_hasil:
+                h_terbaik = kandidat_hasil[0]["h"]
+                _, ent = _ambil_objek(doc, h_terbaik)
+                _zoom_ke(acad, doc, ent, h_terbaik, pilih=True, fokus=True)
+
+            return {
+                "ok": True,
+                "mode": "cari_puzzle",
+                "target": {"jumlah_sudut": n_target, "sisi": sisi_target, "sudut_dalam": sudut_target, "luas": _r(luas_acuan, 2) if luas_acuan else None},
+                "total_cocok_bentuk": len(terpilih),
+                "kandidat": kandidat_hasil,
+            }
 
     return _jalankan(_eksekusi)
 
