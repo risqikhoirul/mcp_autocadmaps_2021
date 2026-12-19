@@ -1,3 +1,4 @@
 mcp>=2.0.0
 pywin32>=306
 pypdf>=4.0.0
+Pillow>=10.0.0

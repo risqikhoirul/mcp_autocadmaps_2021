@@ -6,7 +6,7 @@ Server ini dirancang untuk membantu pekerjaan pemetaan, validasi pertanahan, dan
 - Mencari poligon bidang tanah berdasarkan luas, titik koordinat, atau teks NIB (termasuk teks di dalam atribut blok).
 - Mencari bidang tanpa NIB ala **puzzle** (berdasarkan bentuk, panjang sisi, sudut dalam, tahan rotasi/cerminan) serta menelusuri **denah tetangga terdekat** di sekelilingnya.
 - Menghitung koordinat dan **menggambar polyline bidang KW4 baru** yang menempel rapi ke sisi tetangga atau patok awal, lengkap dengan cek tumpang tindih (*overlap*).
-- Membaca surat ukur atau sertifikat berbentuk PDF (berbasis teks) lalu mencocokkannya dengan poligon di DWG.
+- Membaca surat ukur atau sertifikat berbentuk PDF, **baik PDF berbasis teks maupun PDF hasil foto scan** (otomatis memakai OCR bawaan Windows dan melampirkan gambar halaman ke AI agar angka sisi dan sketsanya terbaca jelas).
 - Mengonversi koordinat DWG (**TM-3 Indonesia** maupun **UTM WGS84**) ke Lintang/Bujur dan sebaliknya tanpa pustaka tambahan.
 - Mengecek wilayah administratif (Desa/Kecamatan/Kabupaten), melakukan overlay terhadap layanan geospasial publik (ESDM dan endpoint ArcGIS REST lainnya), serta membuat tautan langsung ke **BHUMI ATR/BPN**.
 
@@ -47,7 +47,7 @@ pip install -r requirements.txt
 Paket yang dipasang:
 - `mcp>=2.0.0` untuk protokol Model Context Protocol.
 - `pywin32>=306` untuk koneksi COM Automation ke AutoCAD.
-- `pypdf>=4.0.0` untuk membaca teks dari file PDF surat ukur atau sertifikat.
+- `pypdf>=4.0.0` dan `Pillow>=10.0.0` untuk membaca teks maupun mengekstrak gambar dari file PDF surat ukur hasil foto scan.
 
 ### Langkah 3: Verifikasi instalasi (tanpa perlu membuka AutoCAD)
 
@@ -148,7 +148,7 @@ Tabel zona TM-3 yang paling sering dipakai:
 
 | Tool | Kegunaan |
 |---|---|
-| `baca_pdf_surat_ukur` | Ekstrak NIB, luas, nomor surat ukur, nomor hak, dan kandidat panjang sisi dari PDF berbasis teks. |
+| `baca_pdf_surat_ukur` | Baca PDF surat ukur/sertifikat berbasis teks maupun **hasil foto scan** (otomatis OCR Windows + kirim gambar ke AI untuk baca sketsa, NIB, luas, dan panjang sisi). |
 | `validasi_bidang` | Validasi satu bidang sekaligus dalam satu panggilan: cari penanda NIB, temukan poligonnya, cocokkan luas dan panjang sisi, lalu zoom ke bidang terbaik. |
 
 ### C. Koordinat dan Referensi Geospasial Publik
@@ -298,7 +298,7 @@ Server MCP ini terintegrasi dengan API lokal maupun API geospasial publik melalu
 ## 8. Batasan dan Troubleshooting
 
 1. **Error "AutoCAD sedang sibuk":** Terjadi jika ada dialog terbuka, Anda sedang mengetik di command line AutoCAD, atau teks sedang dalam mode edit. Tekan `ESC` dua kali di AutoCAD lalu ulangi perintah.
-2. **PDF hasil scan (gambar):** `pypdf` hanya membaca PDF yang memiliki lapisan teks. Untuk PDF hasil scan, buka file PDF-nya langsung di chat AI client Anda agar dibaca secara visual, lalu berikan NIB dan luasnya ke `validasi_bidang`.
+2. **PDF hasil foto scan:** `baca_pdf_surat_ukur` otomatis mengekstrak gambar scan dari PDF, menjalankan OCR bawaan Windows 10/11, dan melampirkan gambarnya ke AI client agar angka sisi di sketsa tetap terbaca. Jika gambar di dalam PDF tidak memakai format gambar standar (misalnya dibungkus vektor), pasang paket opsional `pymupdf` (`pip install pymupdf`).
 3. **Server kementerian lambat atau timeout:** Sebagian server GIS kementerian/daerah sering mengalami gangguan jaringan atau membatasi akses otomatis. `cek_referensi_spasial` memberi batas waktu 10 detik per layanan dan tetap mengembalikan hasil dari layanan lain serta tautan BHUMI jika salah satu server gagal diakses.
 4. **Object Data Map 3D & MPOLYGON:** Saat ini belum didukung. Jika NIB di DWG hanya tersimpan di tabel Object Data (bukan `TEXT`, `MTEXT`, atau atribut blok), pencarian teks belum dapat membacanya.
 5. **Kepastian hukum:** Seluruh hasil overlay dari portal publik maupun perhitungan dari DWG bersifat referensi teknis awal. Penetapan batas, status hak, blokir, atau sita tetap mengacu pada dokumen resmi di Kantor Pertanahan setempat.

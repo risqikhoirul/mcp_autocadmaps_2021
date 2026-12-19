@@ -63,6 +63,8 @@ def _pasang_pengganti() -> None:
                 pass
 
         types_mod.ToolAnnotations = lambda **kwargs: kwargs
+        types_mod.TextContent = lambda **kwargs: types.SimpleNamespace(**kwargs)
+        types_mod.ImageContent = lambda **kwargs: types.SimpleNamespace(**kwargs)
         mcpserver_mod.MCPServer = MCPServer
         sys.modules.update(
             {"mcp": mcp_pkg, "mcp.server": server_pkg, "mcp.server.mcpserver": mcpserver_mod, "mcp.types": types_mod}
@@ -325,9 +327,35 @@ class UjiTool(DenganAutoCADTiruan):
         self.assertFalse(hasil["ok"])
 
     def test_pdf_tidak_ada(self):
-        hasil = json.loads(server.baca_pdf_surat_ukur(r"D:\tidak\ada.pdf"))
+        konten = server.baca_pdf_surat_ukur(r"D:\tidak\ada.pdf")
+        hasil = json.loads(konten[0].text)
         self.assertFalse(hasil["ok"])
         self.assertIn("tidak ditemukan", hasil["pesan"])
+
+    def test_pdf_hasil_foto_scan(self):
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 100), color="white").save(buf, format="PNG")
+        jpeg_bytes = server._optimalkan_gambar_jpeg(buf.getvalue())
+        self.assertTrue(jpeg_bytes.startswith(b"\xff\xd8"))
+
+        asli = (server._baca_teks_pdf, server._ekstrak_gambar_pdf, server._ocr_windows_gambar)
+        server._baca_teks_pdf = lambda _p, _h="": ("", 1, [0])
+        server._ekstrak_gambar_pdf = lambda _p, _i, maks_gambar=3: [jpeg_bytes]
+        server._ocr_windows_gambar = lambda _g: "SURAT UKUR\nNIB 10.05.04.07.00123\nLuas 250 m2"
+        try:
+            konten = server.baca_pdf_surat_ukur("scan.pdf")
+            self.assertEqual(len(konten), 2)
+            meta = json.loads(konten[0].text)
+            self.assertTrue(meta["ok"])
+            self.assertEqual(meta["sumber"], "foto_scan")
+            self.assertEqual(meta["nib"], ["1005040700123"])
+            self.assertEqual(meta["luas_m2"], [250.0])
+            self.assertEqual(konten[1].mime_type, "image/jpeg")
+        finally:
+            server._baca_teks_pdf, server._ekstrak_gambar_pdf, server._ocr_windows_gambar = asli
 
 
 class UjiKoordinatDanReferensi(DenganAutoCADTiruan):

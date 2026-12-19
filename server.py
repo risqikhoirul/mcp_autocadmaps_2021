@@ -10,13 +10,17 @@ agar hemat token di sisi AI client.
 
 from __future__ import annotations
 
+import base64
 import ctypes
+import io
 import json
 import logging
 import math
 import re
 import ssl
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -31,7 +35,7 @@ import pythoncom
 import pywintypes
 import win32com.client
 from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
+from mcp.types import ImageContent, TextContent, ToolAnnotations
 
 # Server stdio memakai stdout untuk protokol, jadi log wajib ke stderr.
 logging.basicConfig(
@@ -1122,6 +1126,115 @@ def _baca_teks_pdf(file_pdf: str, halaman: str = "") -> tuple[str, int, list[int
     return teks, total, indeks
 
 
+def _optimalkan_gambar_jpeg(data_mentah: bytes, maks_sisi: int = 1600) -> bytes:
+    """Ubah gambar scan (PNG/TIFF/JPEG) menjadi JPEG terkompresi agar ringan dikirim."""
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(data_mentah)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            w, h = img.size
+            if max(w, h) > maks_sisi:
+                skala = maks_sisi / float(max(w, h))
+                img = img.resize((max(1, int(w * skala)), max(1, int(h * skala))), Image.Resampling.LANCZOS)
+            keluar = io.BytesIO()
+            img.save(keluar, format="JPEG", quality=82, optimize=True)
+            return keluar.getvalue()
+    except ImportError:
+        if data_mentah.startswith(b"\xff\xd8"):
+            return data_mentah
+        raise GalatAutoCAD("Pustaka Pillow belum terpasang untuk memproses gambar scan. Jalankan: pip install Pillow")
+
+
+def _ekstrak_gambar_pdf(file_pdf: str, indeks: list[int], maks_gambar: int = 3) -> list[bytes]:
+    """Ekstrak gambar halaman dari PDF hasil scan (foto) sebagai daftar byte JPEG."""
+    jalur = Path(file_pdf.strip().strip('"')).expanduser()
+    gambar: list[bytes] = []
+    try:
+        from pypdf import PdfReader
+
+        pembaca = PdfReader(str(jalur))
+        if pembaca.is_encrypted:
+            pembaca.decrypt("")
+        for i in indeks:
+            for item in pembaca.pages[i].images:
+                try:
+                    gambar.append(_optimalkan_gambar_jpeg(item.data))
+                except Exception:  # noqa: BLE001
+                    continue
+                if len(gambar) >= maks_gambar:
+                    return gambar
+    except Exception:  # noqa: BLE001
+        pass
+
+    if not gambar:
+        try:
+            import fitz  # type: ignore
+
+            with fitz.open(str(jalur)) as doc_pdf:
+                for i in indeks:
+                    pix = doc_pdf[i].get_pixmap(dpi=150)
+                    gambar.append(_optimalkan_gambar_jpeg(pix.tobytes("jpeg")))
+                    if len(gambar) >= maks_gambar:
+                        break
+        except ImportError:
+            pass
+    return gambar
+
+
+def _ocr_windows_gambar(daftar_jpeg: list[bytes]) -> str:
+    """
+    Jalankan OCR bawaan Windows 10/11 (Windows.Media.Ocr) pada gambar scan tanpa
+    memerlukan paket eksternal. Mengembalikan string kosong bila tidak tersedia.
+    """
+    if not daftar_jpeg or sys.platform != "win32":
+        return ""
+    ps_script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await-WinRT($op, [Type]$type) {
+    $task = $asTaskGeneric.MakeGenericMethod($type).Invoke($null, @($op))
+    $task.Wait() | Out-Null
+    return $task.Result
+}
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if (-not $engine) { exit 0 }
+foreach ($path in $args) {
+    $file = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+    $stream = Await-WinRT ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bmp = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $res = Await-WinRT ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+    Write-Output $res.Text
+}
+"""
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths: list[str] = []
+            for idx, data in enumerate(daftar_jpeg):
+                p = Path(tmpdir) / f"hal_{idx}.jpg"
+                p.write_bytes(data)
+                paths.append(str(p))
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script, *paths],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 # ---------------------------------------------------------------------------
 # Tool: informasi dan pencarian (hanya membaca)
 # ---------------------------------------------------------------------------
@@ -1375,43 +1488,91 @@ def zoom_objek(handle: str, pilih: bool = True, fokus: bool = True) -> str:
 
 
 @mcp.tool(annotations=BACA, structured_output=False)
-def baca_pdf_surat_ukur(file_pdf: str, halaman: str = "", sertakan_teks: bool = False) -> str:
+def baca_pdf_surat_ukur(
+    file_pdf: str,
+    halaman: str = "",
+    sertakan_teks: bool = False,
+    maks_gambar: int = 3,
+) -> list[TextContent | ImageContent]:
     """
-    Baca PDF surat ukur atau sertifikat berbasis teks, lalu ambil NIB, luas, nomor
-    surat ukur, nomor hak, dan kandidat panjang sisi. PDF hasil pindai (gambar) tidak
-    punya lapisan teks; untuk file seperti itu, buka PDF-nya langsung di AI client.
+    Baca PDF surat ukur atau sertifikat, baik yang berbasis teks maupun hasil foto
+    scan. Untuk PDF berbasis teks, mengembalikan NIB, luas, nomor surat ukur, dan
+    kandidat panjang sisi. Untuk PDF hasil scan, menjalankan OCR Windows dan juga
+    mengirim gambar halaman langsung agar AI dapat membaca angka sisi dan sketsanya.
 
     Args:
         file_pdf: Path lengkap file PDF.
         halaman: Halaman yang dibaca, contoh "1" atau "1-3,5". Kosong berarti semua.
         sertakan_teks: True untuk ikut mengirim teks mentah (maks. 3000 karakter).
+        maks_gambar: Jumlah maksimum gambar scan yang dikirim saat PDF berupa foto.
     """
-
-    def _eksekusi() -> dict[str, Any]:
+    try:
         teks, total, indeks = _baca_teks_pdf(file_pdf, halaman)
-        if len(teks.strip()) < 20:
-            return {
-                "ok": False,
-                "pesan": (
-                    "PDF ini tidak memiliki lapisan teks, kemungkinan hasil pindai. "
-                    "Buka file PDF langsung di AI client untuk dibaca sebagai gambar, "
-                    "lalu isi nilai luas dan NIB secara manual ke validasi_bidang."
-                ),
+        if len(teks.strip()) >= 20:
+            data: dict[str, Any] = {
+                "ok": True,
+                "sumber": "teks_pdf",
                 "jumlah_halaman": total,
+                "halaman_dibaca": [i + 1 for i in indeks],
+                **_urai_surat_ukur(teks),
+                "catatan": "Hasil ekstraksi pola teks. Periksa ulang sebelum dijadikan acuan.",
             }
-        data: dict[str, Any] = {
+            if sertakan_teks:
+                data["teks"] = teks[:3000]
+                data["teks_terpotong"] = True if len(teks) > 3000 else None
+            return [TextContent(type="text", text=_json(data))]
+
+        # PDF hasil foto scan: ekstrak gambar halaman + jalankan OCR Windows
+        gambar_list = _ekstrak_gambar_pdf(file_pdf, indeks, maks_gambar=max(1, maks_gambar))
+        if not gambar_list:
+            return [
+                TextContent(
+                    type="text",
+                    text=_json(
+                        {
+                            "ok": False,
+                            "jumlah_halaman": total,
+                            "pesan": (
+                                "PDF tidak memiliki lapisan teks dan gambar di dalamnya gagal diekstrak. "
+                                "Buka file PDF langsung di AI client atau pasang pymupdf (pip install pymupdf)."
+                            ),
+                        }
+                    ),
+                )
+            ]
+
+        teks_ocr = _ocr_windows_gambar(gambar_list)
+        info_ocr = _urai_surat_ukur(teks_ocr) if teks_ocr else {}
+        data_scan: dict[str, Any] = {
             "ok": True,
+            "sumber": "foto_scan",
             "jumlah_halaman": total,
             "halaman_dibaca": [i + 1 for i in indeks],
-            **_urai_surat_ukur(teks),
-            "catatan": "Hasil ekstraksi pola teks. Periksa ulang sebelum dijadikan acuan.",
+            "jumlah_gambar": len(gambar_list),
+            **info_ocr,
+            "catatan": (
+                "PDF hasil foto scan. Gambar halaman dilampirkan agar Anda dapat membaca "
+                "langsung NIB, luas, bentuk sketsa, panjang sisi, dan nama tetangga."
+            ),
         }
-        if sertakan_teks:
-            data["teks"] = teks[:3000]
-            data["teks_terpotong"] = True if len(teks) > 3000 else None
-        return data
+        if sertakan_teks and teks_ocr:
+            data_scan["teks_ocr"] = teks_ocr[:3000]
 
-    return _jalankan(_eksekusi)
+        konten: list[TextContent | ImageContent] = [TextContent(type="text", text=_json(data_scan))]
+        for g in gambar_list:
+            konten.append(
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(g).decode("ascii"),
+                    mime_type="image/jpeg",
+                )
+            )
+        return konten
+    except GalatAutoCAD as exc:
+        return [TextContent(type="text", text=_json({"ok": False, "pesan": str(exc)}))]
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Galat membaca PDF")
+        return [TextContent(type="text", text=_json({"ok": False, "pesan": f"Galat membaca PDF: {exc}"}))]
 
 
 @mcp.tool(annotations=BACA, structured_output=False)
@@ -1448,9 +1609,16 @@ def validasi_bidang(
         sumber: dict[str, Any] = {}
 
         if file_pdf.strip():
-            teks_pdf, _, _ = _baca_teks_pdf(file_pdf)
+            teks_pdf, _, indeks_pdf = _baca_teks_pdf(file_pdf)
             if len(teks_pdf.strip()) < 20:
-                catatan.append("PDF tidak memiliki lapisan teks, data PDF diabaikan.")
+                gambar_scan = _ekstrak_gambar_pdf(file_pdf, indeks_pdf, maks_gambar=2)
+                teks_pdf = _ocr_windows_gambar(gambar_scan)
+                if teks_pdf:
+                    sumber["pdf_ocr"] = True
+            if len(teks_pdf.strip()) < 20:
+                catatan.append(
+                    "PDF hasil foto scan tidak terbaca otomatis oleh OCR; panggil baca_pdf_surat_ukur untuk melihat gambar scannya."
+                )
             else:
                 hasil_pdf = _urai_surat_ukur(teks_pdf)
                 if not kunci and hasil_pdf["nib"]:
