@@ -1,0 +1,1815 @@
+"""
+Server MCP lokal untuk AutoCAD Map 3D 2021 melalui COM Automation.
+
+Fokus: mencari dan memvalidasi poligon bidang tanah pada file DWG yang sedang
+terbuka, termasuk mencocokkannya dengan data surat ukur atau sertifikat (PDF).
+
+Semua tool mengembalikan JSON ringkas (tanpa spasi dan tanpa field kosong)
+agar hemat token di sisi AI client.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import math
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator, Literal, TypeVar
+
+import pythoncom
+import pywintypes
+import win32com.client
+from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
+
+# Server stdio memakai stdout untuk protokol, jadi log wajib ke stderr.
+logging.basicConfig(
+    stream=sys.stderr,
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+log = logging.getLogger("autocad-map3d")
+
+mcp = MCPServer("autocad-map3d-bidang-tanah")
+
+T = TypeVar("T")
+
+# ---------------------------------------------------------------------------
+# Konstanta
+# ---------------------------------------------------------------------------
+
+# HRESULT saat AutoCAD sedang sibuk (ada dialog terbuka atau perintah berjalan).
+HR_SIBUK = {
+    -2147418111,  # RPC_E_CALL_REJECTED (0x80010001)
+    -2147417846,  # RPC_E_SERVERCALL_RETRYLATER (0x8001010A)
+}
+# HRESULT saat instance AutoCAD tidak ditemukan atau ProgID tidak terdaftar.
+HR_TIDAK_ADA = {-2147221021, -2147221005}
+
+PROGID_AUTOCAD = (
+    "AutoCAD.Application.24",
+    "AutoCAD.Application",
+    "AutoCAD.Application.24.0",
+)
+
+POLA_HANDLE = re.compile(r"^[0-9A-Fa-f]+$")
+
+# Tipe DXF dan ObjectName yang diperlakukan sebagai poligon bidang.
+DXF_POLIGON = "LWPOLYLINE,POLYLINE"
+OBJEK_POLIGON = {"AcDbPolyline", "AcDb2dPolyline", "AcDb3dPolyline"}
+
+BATAS_UKURAN_PDF = 50 * 1024 * 1024  # 50 MB
+BATAS_HTTP_DETIK = 10
+
+# Katalog portal dan endpoint geospasial publik Indonesia.
+KATALOG_GEOSPASIAL: dict[str, dict[str, Any]] = {
+    "bhumi_atrbpn": {
+        "nama": "BHUMI ATR/BPN",
+        "url": "https://bhumi.atrbpn.go.id/peta",
+        "jenis": "portal_web",
+        "kegunaan": "Peta bidang tanah (NIB, nomor hak, luas, ZNT)",
+    },
+    "gistaru_atrbpn": {
+        "nama": "GISTARU RTR & RDTR Interaktif",
+        "url": "https://gistaru.atrbpn.go.id/rdtrinteraktif",
+        "url_rtr": "https://gistaru.atrbpn.go.id/rtronline",
+        "jenis": "portal_web",
+        "kegunaan": "Pola ruang, struktur ruang, dan peraturan zonasi RDTR",
+    },
+    "big_inageoportal": {
+        "nama": "Ina-Geoportal & Geoportal BIG",
+        "url": "https://tanahair.indonesia.go.id",
+        "url_geoportal": "https://geoportal.big.go.id",
+        "jenis": "portal_web",
+        "kegunaan": "Peta dasar RBI dan batas wilayah administrasi",
+    },
+    "esdm_air_tanah": {
+        "nama": "ESDM - Zona Konservasi Air Tanah",
+        "url": "https://geoportal.esdm.go.id/gis4/rest/services/Zona_Konservasi_Air_Tanah/MapServer/0",
+        "jenis": "arcgis_rest",
+        "kegunaan": "Cek zona konservasi air tanah dan cekungan air tanah (CAT)",
+    },
+    "esdm_karst": {
+        "nama": "ESDM - Kawasan Bentang Alam Karst",
+        "url": "https://geoportal.esdm.go.id/gis4/rest/services/BGE_GL/Kawasan_Bentang_Alam_Karst/MapServer/0",
+        "jenis": "arcgis_rest",
+        "kegunaan": "Cek tumpang tindih dengan kawasan lindung geologi karst",
+    },
+    "esdm_krb_gunung": {
+        "nama": "ESDM - KRB Gunung Api",
+        "url": "https://geoportal.esdm.go.id/gis4/rest/services/BGV_GA/KRB_Gunung_Api_Area/MapServer/0",
+        "jenis": "arcgis_rest",
+        "kegunaan": "Cek kawasan rawan bencana gunung api",
+    },
+    "esdm_momi": {
+        "nama": "ESDM - Minerba One Map Indonesia (MOMI)",
+        "url": "https://momi.minerba.esdm.go.id/gisserver/rest/services",
+        "jenis": "arcgis_rest_direktori",
+        "kegunaan": "Direktori layanan pertambangan dan WIUP",
+    },
+    "klhk_ruangkita": {
+        "nama": "Ruang Kita / Geoportal KLHK",
+        "url": "https://ruangkita.net",
+        "jenis": "portal_web",
+        "kegunaan": "Batas kawasan hutan, lahan gambut, dan tutupan lahan",
+    },
+    "bnpb_inarisk": {
+        "nama": "InaRISK BNPB",
+        "url": "https://inarisk.bnpb.go.id",
+        "jenis": "portal_web",
+        "kegunaan": "Indeks bahaya dan risiko bencana",
+    },
+    "ksp_inasdi": {
+        "nama": "Portal Kebijakan Satu Peta (KSP)",
+        "url": "https://portalksp.ina-sdi.or.id",
+        "jenis": "portal_web",
+        "kegunaan": "Integrasi peta lintas kementerian/lembaga",
+    },
+    "nominatim_osm": {
+        "nama": "OpenStreetMap Nominatim",
+        "url": "https://nominatim.openstreetmap.org",
+        "jenis": "geocoder",
+        "kegunaan": "Cari alamat/desa/kecamatan dan reverse-geocode koordinat",
+    },
+}
+
+# Anotasi MCP agar client tahu tool mana yang aman dan mana yang mengubah DWG.
+BACA = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+UBAH = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+HAPUS = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+
+
+class GalatAutoCAD(RuntimeError):
+    """Galat yang pesannya aman ditampilkan langsung ke pengguna."""
+
+
+# ---------------------------------------------------------------------------
+# Utilitas umum
+# ---------------------------------------------------------------------------
+
+
+def _buang_kosong(data: Any) -> Any:
+    """Hapus nilai None, string kosong, list kosong, dan dict kosong secara rekursif."""
+    if isinstance(data, dict):
+        bersih = {k: _buang_kosong(v) for k, v in data.items()}
+        return {k: v for k, v in bersih.items() if v not in (None, "", [], {})}
+    if isinstance(data, list):
+        return [_buang_kosong(v) for v in data]
+    return data
+
+
+def _json(data: dict[str, Any]) -> str:
+    """Serialisasi JSON ringkas tanpa spasi untuk menghemat token."""
+    return json.dumps(_buang_kosong(data), ensure_ascii=False, separators=(",", ":"))
+
+
+def _r(nilai: float, digit: int = 3) -> float:
+    return round(float(nilai), digit)
+
+
+def _pesan_com(exc: pywintypes.com_error) -> str:
+    """Terjemahkan galat COM menjadi pesan yang bisa ditindaklanjuti pengguna."""
+    if exc.hresult in HR_SIBUK:
+        return (
+            "AutoCAD sedang sibuk: ada dialog terbuka, perintah yang masih berjalan, "
+            "atau teks yang sedang diedit. Tekan ESC di AutoCAD, lalu coba lagi."
+        )
+    if exc.hresult in HR_TIDAK_ADA:
+        return (
+            "AutoCAD Map 3D 2021 tidak ditemukan. Pastikan aplikasinya sudah berjalan "
+            "dan ada file DWG yang terbuka."
+        )
+    detail = exc.excepinfo[2] if exc.excepinfo and len(exc.excepinfo) > 2 else str(exc)
+    return f"Galat COM ({hex(exc.hresult & 0xFFFFFFFF)}): {detail}"
+
+
+def _coba_ulang(fungsi: Callable[[], T], ulang: int = 3, jeda: float = 0.25) -> T:
+    """Jalankan operasi COM dan ulangi sebentar bila AutoCAD sedang sibuk."""
+    for percobaan in range(ulang + 1):
+        try:
+            return fungsi()
+        except pywintypes.com_error as exc:
+            if exc.hresult in HR_SIBUK and percobaan < ulang:
+                time.sleep(jeda * (percobaan + 1))
+                continue
+            raise
+    raise GalatAutoCAD("Operasi COM gagal setelah beberapa kali dicoba.")
+
+
+def _jalankan(fungsi: Callable[[], dict[str, Any]]) -> str:
+    """Bungkus eksekusi tool dengan penanganan galat yang seragam."""
+    try:
+        return _json(fungsi())
+    except GalatAutoCAD as exc:
+        return _json({"ok": False, "pesan": str(exc)})
+    except pywintypes.com_error as exc:
+        log.warning("Galat COM: %s", exc)
+        return _json({"ok": False, "pesan": _pesan_com(exc)})
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Galat tak terduga")
+        return _json({"ok": False, "pesan": f"Galat tak terduga: {exc}"})
+
+
+def _cek_handle(handle: str) -> str:
+    """Pastikan handle berupa heksadesimal sebelum dipakai di COM maupun AutoLISP."""
+    bersih = handle.strip()
+    if not bersih:
+        raise GalatAutoCAD("Handle tidak boleh kosong.")
+    if not POLA_HANDLE.fullmatch(bersih):
+        raise GalatAutoCAD(f"Handle '{bersih}' tidak valid. Gunakan karakter heksadesimal (0-9, A-F).")
+    return bersih.upper()
+
+
+def _cek_warna(warna: int | None) -> None:
+    if warna is not None and not 0 <= int(warna) <= 256:
+        raise GalatAutoCAD("Warna harus kode ACI 0 sampai 256 (1 merah, 2 kuning, 3 hijau, 5 biru, 7 putih).")
+
+
+# ---------------------------------------------------------------------------
+# Geometri murni (tanpa COM, mudah diuji)
+# ---------------------------------------------------------------------------
+
+
+def _luas_shoelace(titik: list[tuple[float, float]]) -> float:
+    """Luas poligon (nilai mutlak) dengan rumus shoelace, mengabaikan lengkung."""
+    n = len(titik)
+    if n < 3:
+        return 0.0
+    jumlah = 0.0
+    for i in range(n):
+        x0, y0 = titik[i]
+        x1, y1 = titik[(i + 1) % n]
+        jumlah += x0 * y1 - x1 * y0
+    return abs(jumlah) / 2.0
+
+
+def _pusat_poligon(titik: list[tuple[float, float]]) -> tuple[float, float]:
+    """Centroid poligon. Bila luas mendekati nol, pakai rata-rata titik."""
+    n = len(titik)
+    if n == 0:
+        return (0.0, 0.0)
+    rata = (sum(p[0] for p in titik) / n, sum(p[1] for p in titik) / n)
+    if n < 3:
+        return rata
+
+    luas2 = cx = cy = 0.0
+    for i in range(n):
+        x0, y0 = titik[i]
+        x1, y1 = titik[(i + 1) % n]
+        silang = x0 * y1 - x1 * y0
+        luas2 += silang
+        cx += (x0 + x1) * silang
+        cy += (y0 + y1) * silang
+    if abs(luas2) < 1e-9:
+        return rata
+    faktor = 1.0 / (3.0 * luas2)
+    return (cx * faktor, cy * faktor)
+
+
+def _titik_dalam_poligon(
+    x: float, y: float, titik: list[tuple[float, float]], eps: float = 1e-9
+) -> bool:
+    """Ray casting. Titik yang tepat berada di garis batas dianggap di dalam."""
+    n = len(titik)
+    if n < 3:
+        return False
+    di_dalam = False
+    for i in range(n):
+        x1, y1 = titik[i]
+        x2, y2 = titik[(i + 1) % n]
+        dx, dy = x2 - x1, y2 - y1
+        if abs((x - x1) * dy - (y - y1) * dx) <= eps and (
+            min(x1, x2) - eps <= x <= max(x1, x2) + eps
+            and min(y1, y2) - eps <= y <= max(y1, y2) + eps
+        ):
+            return True
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * dx / dy:
+            di_dalam = not di_dalam
+    return di_dalam
+
+
+def _panjang_sisi(titik: list[tuple[float, float]], digit: int = 2) -> list[float]:
+    """Panjang sisi lurus antar titik berurutan pada poligon tertutup."""
+    n = len(titik)
+    return [
+        round(math.hypot(titik[(i + 1) % n][0] - titik[i][0], titik[(i + 1) % n][1] - titik[i][1]), digit)
+        for i in range(n)
+    ]
+
+
+def _cocokkan_sisi(harapan: list[float], aktual: list[float], toleransi: float) -> dict[str, Any]:
+    """
+    Pasangkan setiap panjang sisi dari dokumen dengan sisi DWG terdekat yang belum
+    terpakai. Urutan sisi di surat ukur sering berbeda arah, jadi tidak dicocokkan berurutan.
+    """
+    sisa = list(aktual)
+    rincian: list[list[float | None]] = []
+    for s in harapan:
+        if not sisa:
+            rincian.append([s, None, None])
+            continue
+        j = min(range(len(sisa)), key=lambda k: abs(sisa[k] - s))
+        a = sisa.pop(j)
+        rincian.append([s, a, round(a - s, 3)])
+
+    selisih = [abs(d[2]) for d in rincian if d[2] is not None]
+    lolos = len(harapan) == len(aktual) and all(
+        d[2] is not None and abs(d[2]) <= toleransi for d in rincian
+    )
+    hasil: dict[str, Any] = {
+        "lolos": lolos,
+        "jumlah_dokumen": len(harapan),
+        "jumlah_dwg": len(aktual),
+        "maks_selisih": round(max(selisih), 3) if selisih else None,
+    }
+    if not lolos:
+        hasil["rincian"] = rincian  # [dokumen, dwg, selisih], hanya saat tidak lolos
+    return hasil
+
+
+# ---------------------------------------------------------------------------
+# Teks dan angka (tanpa COM)
+# ---------------------------------------------------------------------------
+
+
+def _bersihkan_mtext(mentah: str) -> str:
+    """Buang kode format MText seperti {\\fArial|b0;...}, \\H0.8x;, \\P."""
+    teks = mentah.replace("\\P", "\n").replace("\\~", " ")
+    teks = re.sub(r"\\[A-Za-z][^;\\{}]*;", "", teks)
+    return teks.replace("{", "").replace("}", "").strip()
+
+
+def _token_angka(teks: str) -> list[str]:
+    """Ambil setiap kelompok angka (boleh berpemisah . - /) sebagai digit saja."""
+    return [re.sub(r"\D", "", t) for t in re.findall(r"\d[\d.\-/]*\d|\d", teks)]
+
+
+def _pembuat_pencocok(kata_kunci: str, beda_huruf: bool = False) -> Callable[[str], bool]:
+    """
+    Buat fungsi pencocok teks. Kata kunci yang berupa nomor (NIB, nomor hak)
+    dicocokkan berdasarkan digitnya saja, sehingga "10.05.04.07.00123" cocok dengan
+    "1005040700123". Kata kunci lain dicocokkan sebagai potongan teks.
+    """
+    kunci = kata_kunci.strip()
+    digit = re.sub(r"\D", "", kunci)
+    if re.fullmatch(r"[\d\s.\-/]+", kunci) and len(digit) >= 5:
+        return lambda teks: any(digit in token for token in _token_angka(teks))
+
+    def _rapikan(s: str) -> str:
+        s = " ".join(s.split())
+        return s if beda_huruf else s.casefold()
+
+    kunci_rapi = _rapikan(kunci)
+    return lambda teks: kunci_rapi in _rapikan(teks)
+
+
+def _angka_id(teks: str) -> float | None:
+    """
+    Ubah angka format Indonesia menjadi float.
+    "1.234" -> 1234, "1.234,56" -> 1234.56, "12,5" -> 12.5, "12.50" -> 12.5.
+    """
+    s = teks.strip().rstrip(".,")
+    if not s:
+        return None
+    if "." in s and "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    elif re.fullmatch(r"\d{1,3}(\.\d{3})+", s):
+        s = s.replace(".", "")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _unik(daftar: list[Any]) -> list[Any]:
+    hasil: list[Any] = []
+    for item in daftar:
+        if item not in hasil:
+            hasil.append(item)
+    return hasil
+
+
+def _urai_surat_ukur(teks: str) -> dict[str, Any]:
+    """
+    Ambil NIB, luas, nomor surat ukur, nomor hak, dan kandidat panjang sisi dari
+    teks PDF. Pola dibuat longgar karena format dokumen BPN bervariasi; hasilnya
+    perlu dibaca ulang oleh AI atau pengguna sebelum dipakai sebagai acuan final.
+    """
+    nib = _unik(
+        [
+            re.sub(r"\D", "", m)
+            for m in re.findall(r"\bNIB\b[^\d\n]{0,12}(\d[\d.\s\-]{6,26}\d)", teks, re.IGNORECASE)
+            if len(re.sub(r"\D", "", m)) >= 8
+        ]
+    )
+    luas = _unik(
+        [
+            v
+            for m in re.findall(
+                r"luas[^\d\n]{0,30}?(\d[\d.,]*)\s*(?:m\s*2|m²|m\^2|meter\s+persegi)",
+                teks,
+                re.IGNORECASE,
+            )
+            if (v := _angka_id(m)) is not None and v > 0
+        ]
+    )
+    nomor_su = _unik(
+        re.findall(
+            r"(?:surat\s+ukur|\bSU\b)[^\n\d]{0,20}?(?:no(?:mor|\.)?\s*[:.]?\s*)?(\d[\w./\-]{2,40})",
+            teks,
+            re.IGNORECASE,
+        )
+    )
+    nomor_hak = _unik(
+        re.findall(
+            r"(?:hak\s+milik|hak\s+guna\s+bangunan|hak\s+pakai|\bHM\b|\bHGB\b)[^\n\d]{0,15}?(\d[\d./\-]{0,30})",
+            teks,
+            re.IGNORECASE,
+        )
+    )
+    sisi = [
+        v
+        for m in re.findall(r"(?<![\d.,])(\d{1,4}[.,]\d{1,3})\s*m(?![²2a-zA-Z])", teks, re.IGNORECASE)
+        if (v := _angka_id(m)) is not None and 0 < v < 10000
+    ][:50]
+    return {
+        "nib": nib,
+        "luas_m2": luas,
+        "nomor_surat_ukur": nomor_su[:5],
+        "nomor_hak": nomor_hak[:5],
+        "kandidat_sisi_m": sisi,
+    }
+
+
+def _urai_halaman(spesifikasi: str, total: int) -> list[int]:
+    """Ubah "1-3,5" menjadi indeks halaman berbasis nol. Kosong berarti semua halaman."""
+    if not spesifikasi.strip():
+        return list(range(total))
+    hasil: list[int] = []
+    for bagian in spesifikasi.split(","):
+        bagian = bagian.strip()
+        if not bagian:
+            continue
+        try:
+            if "-" in bagian:
+                awal_s, akhir_s = bagian.split("-", 1)
+                awal, akhir = int(awal_s), int(akhir_s)
+            else:
+                awal = akhir = int(bagian)
+        except ValueError as exc:
+            raise GalatAutoCAD(f"Rentang halaman '{bagian}' tidak valid. Contoh: 1-3,5") from exc
+        if awal < 1 or akhir < awal:
+            raise GalatAutoCAD(f"Rentang halaman '{bagian}' tidak valid.")
+        hasil.extend(i - 1 for i in range(awal, min(akhir, total) + 1))
+    return _unik(hasil)
+
+
+# ---------------------------------------------------------------------------
+# Koneksi AutoCAD
+# ---------------------------------------------------------------------------
+
+
+def _ambil_autocad() -> Any:
+    galat_terakhir: pywintypes.com_error | None = None
+    for prog_id in PROGID_AUTOCAD:
+        try:
+            return win32com.client.GetActiveObject(prog_id)
+        except pywintypes.com_error as exc:
+            galat_terakhir = exc
+            if exc.hresult in HR_TIDAK_ADA:
+                continue
+            raise
+    if galat_terakhir is not None:
+        raise galat_terakhir
+    raise GalatAutoCAD("AutoCAD Map 3D 2021 tidak ditemukan.")
+
+
+@contextmanager
+def sesi_autocad() -> Iterator[tuple[Any, Any]]:
+    """Inisialisasi COM di thread ini, lalu kembalikan (aplikasi, dokumen aktif)."""
+    pythoncom.CoInitialize()
+    try:
+        try:
+            acad = _coba_ulang(_ambil_autocad)
+            if _coba_ulang(lambda: acad.Documents.Count) == 0:
+                raise GalatAutoCAD("AutoCAD sudah terbuka, tetapi belum ada file DWG yang dibuka.")
+            doc = _coba_ulang(lambda: acad.ActiveDocument)
+            _coba_ulang(lambda: doc.Name)
+        except pywintypes.com_error as exc:
+            raise GalatAutoCAD(_pesan_com(exc)) from exc
+        yield acad, doc
+    finally:
+        pythoncom.CoUninitialize()
+
+
+@contextmanager
+def tanda_undo(doc: Any) -> Iterator[None]:
+    """Satukan perubahan dalam satu langkah Undo, sehingga cukup satu kali Ctrl+Z."""
+    dimulai = False
+    try:
+        doc.StartUndoMark()
+        dimulai = True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        yield
+    finally:
+        if dimulai:
+            try:
+                doc.EndUndoMark()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _ambil_objek(doc: Any, handle: str) -> tuple[str, Any]:
+    h = _cek_handle(handle)
+    try:
+        return h, _coba_ulang(lambda: doc.HandleToObject(h))
+    except pywintypes.com_error as exc:
+        if exc.hresult in HR_SIBUK:
+            raise
+        raise GalatAutoCAD(f"Objek dengan handle '{h}' tidak ditemukan di DWG aktif.") from exc
+
+
+def _varian_titik(x: float, y: float, z: float = 0.0) -> Any:
+    return win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, (float(x), float(y), float(z)))
+
+
+def _pilih(doc: Any, tipe_dxf: str, layer: str = "", kotak: tuple[float, float, float, float] | None = None) -> list[Any]:
+    """
+    Ambil entitas ModelSpace lewat SelectionSet terfilter. Filter layer mendukung
+    wildcard AutoCAD (contoh "BIDANG*"). Bila `kotak` diisi, AutoCAD sendiri yang
+    menyaring titik sisip di dalam kotak, sehingga jauh lebih ringan di DWG besar.
+    Jika filter kotak ditolak, otomatis kembali ke pemindaian penuh.
+    """
+
+    def _seleksi(pakai_kotak: bool) -> list[Any]:
+        ss = _coba_ulang(lambda: doc.SelectionSets.Add(f"MCP_{uuid.uuid4().hex[:8]}"))
+        try:
+            kode: list[int] = [0, 410]
+            nilai: list[Any] = [tipe_dxf, "Model"]
+            if layer.strip():
+                kode.append(8)
+                nilai.append(layer.strip())
+            if pakai_kotak and kotak:
+                x1, y1, x2, y2 = kotak
+                kode += [-4, 10, -4, 10]
+                nilai += [">,>,*", _varian_titik(x1, y1), "<,<,*", _varian_titik(x2, y2)]
+            f_kode = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_I2, kode)
+            f_nilai = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_VARIANT, nilai)
+            _coba_ulang(lambda: ss.Select(5, None, None, f_kode, f_nilai))  # 5 = acSelectionSetAll
+            return [ss.Item(i) for i in range(ss.Count)]
+        finally:
+            try:
+                ss.Delete()
+            except Exception:  # noqa: BLE001
+                pass
+
+    if kotak:
+        try:
+            return _seleksi(True)
+        except pywintypes.com_error as exc:
+            if exc.hresult in HR_SIBUK:
+                raise
+            log.info("Filter kotak ditolak AutoCAD, beralih ke pemindaian penuh: %s", exc)
+    return _seleksi(False)
+
+
+def _fokus_jendela(acad: Any) -> None:
+    """Bawa jendela AutoCAD ke depan."""
+    try:
+        hwnd = int(acad.HWND)
+        if hwnd:
+            user32 = ctypes.windll.user32
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _kotak_objek(ent: Any) -> tuple[float, float, float, float] | None:
+    try:
+        p_min, p_maks = ent.GetBoundingBox()
+        return (float(p_min[0]), float(p_min[1]), float(p_maks[0]), float(p_maks[1]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _zoom_ke(acad: Any, doc: Any, ent: Any, h: str, pilih: bool, fokus: bool) -> dict[str, Any]:
+    kotak = _kotak_objek(ent)
+    if kotak is None:
+        raise GalatAutoCAD(f"Batas objek '{h}' tidak bisa dibaca, zoom dibatalkan.")
+    x1, y1, x2, y2 = kotak
+    jarak = max(max(x2 - x1, y2 - y1) * 0.25, 5.0)
+    acad.ZoomWindow(_varian_titik(x1 - jarak, y1 - jarak), _varian_titik(x2 + jarak, y2 + jarak))
+    ent.Highlight(True)
+    terpilih = False
+    if pilih:
+        try:
+            doc.SendCommand(f'\x03\x03(sssetfirst nil (ssadd (handent "{h}"))) ')
+            terpilih = True
+        except pywintypes.com_error:
+            pass
+    if fokus:
+        _fokus_jendela(acad)
+    return {"zoom": True, "terpilih": terpilih}
+
+
+def _posisi_teks(ent: Any) -> tuple[float, float]:
+    """
+    Posisi teks yang sebenarnya. TEXT atau atribut yang rata tengah/kanan menyimpan
+    posisi di TextAlignmentPoint, sedangkan InsertionPoint-nya bisa (0,0).
+    """
+    if ent.ObjectName in ("AcDbText", "AcDbAttribute"):
+        try:
+            if int(ent.HorizontalAlignment) != 0 or int(ent.VerticalAlignment) != 0:
+                p = ent.TextAlignmentPoint
+                if abs(float(p[0])) > 1e-9 or abs(float(p[1])) > 1e-9:
+                    return (float(p[0]), float(p[1]))
+        except Exception:  # noqa: BLE001
+            pass
+    p = ent.InsertionPoint
+    return (float(p[0]), float(p[1]))
+
+
+def _kumpulkan_teks(
+    doc: Any,
+    layer: str = "",
+    kotak: tuple[float, float, float, float] | None = None,
+    cocok: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Kumpulkan TEXT, MTEXT, dan atribut blok. Isi teks dicocokkan lebih dulu, baru
+    posisinya dibaca, agar panggilan COM tidak terbuang untuk teks yang tidak relevan.
+    """
+    hasil: list[dict[str, Any]] = []
+    for ent in _pilih(doc, "TEXT,MTEXT,INSERT", layer, kotak):
+        nama = ent.ObjectName
+        if nama == "AcDbBlockReference":
+            try:
+                if not ent.HasAttributes:
+                    continue
+                atribut = ent.GetAttributes()
+            except Exception:  # noqa: BLE001
+                continue
+            for a in atribut:
+                isi = str(a.TextString).strip()
+                if not isi or (cocok and not cocok(isi)):
+                    continue
+                x, y = _posisi_teks(a)
+                hasil.append(
+                    {"h": ent.Handle, "jenis": "atribut", "tag": a.TagString, "teks": isi, "layer": ent.Layer, "x": x, "y": y}
+                )
+            continue
+
+        mentah = str(ent.TextString)
+        isi = _bersihkan_mtext(mentah) if nama == "AcDbMText" else mentah.strip()
+        if not isi or (cocok and not cocok(isi)):
+            continue
+        x, y = _posisi_teks(ent)
+        hasil.append(
+            {"h": ent.Handle, "jenis": "mteks" if nama == "AcDbMText" else "teks", "teks": isi, "layer": ent.Layer, "x": x, "y": y}
+        )
+    return hasil
+
+
+def _teks_keluaran(t: dict[str, Any], jarak: float | None = None) -> dict[str, Any]:
+    keluaran = {
+        "h": t["h"],
+        "teks": t["teks"],
+        "jenis": t["jenis"],
+        "tag": t.get("tag"),
+        "layer": t["layer"],
+        "xy": [_r(t["x"]), _r(t["y"])],
+    }
+    if jarak is not None:
+        keluaran["jarak"] = _r(jarak, 2)
+    return keluaran
+
+
+# ---------------------------------------------------------------------------
+# Poligon bidang
+# ---------------------------------------------------------------------------
+
+
+class Poligon:
+    """Poligon bidang dengan pembacaan properti COM yang malas (lazy) dan di-cache."""
+
+    __slots__ = ("ent", "titik", "kotak", "ujung_berimpit", "_luas", "_h", "_layer")
+
+    def __init__(self, ent: Any, titik: list[tuple[float, float]], ujung_berimpit: bool) -> None:
+        self.ent = ent
+        self.titik = titik
+        self.ujung_berimpit = ujung_berimpit
+        xs = [p[0] for p in titik]
+        ys = [p[1] for p in titik]
+        self.kotak = (min(xs), min(ys), max(xs), max(ys))
+        self._luas: float | None = None
+        self._h: str | None = None
+        self._layer: str | None = None
+
+    @property
+    def luas(self) -> float:
+        if self._luas is None:
+            try:
+                self._luas = float(self.ent.Area)
+            except Exception:  # noqa: BLE001
+                self._luas = _luas_shoelace(self.titik)
+        return self._luas
+
+    @property
+    def h(self) -> str:
+        if self._h is None:
+            self._h = str(self.ent.Handle)
+        return self._h
+
+    @property
+    def layer(self) -> str:
+        if self._layer is None:
+            self._layer = str(self.ent.Layer)
+        return self._layer
+
+    @property
+    def lengkung(self) -> bool:
+        """Deteksi segmen lengkung dari selisih luas AutoCAD dan luas garis lurus (tanpa GetBulge per titik)."""
+        return abs(self.luas - _luas_shoelace(self.titik)) > max(1e-4, self.luas * 1e-6)
+
+    def memuat(self, x: float, y: float) -> bool:
+        x1, y1, x2, y2 = self.kotak
+        if not (x1 - 1e-6 <= x <= x2 + 1e-6 and y1 - 1e-6 <= y <= y2 + 1e-6):
+            return False
+        return _titik_dalam_poligon(x, y, self.titik)
+
+    def ringkas(self, detail: bool = False) -> dict[str, Any]:
+        cx, cy = _pusat_poligon(self.titik)
+        data: dict[str, Any] = {
+            "h": self.h,
+            "layer": self.layer,
+            "luas": _r(self.luas, 2),
+            "pusat": [_r(cx), _r(cy)],
+            "titik": len(self.titik),
+            "lengkung": True if self.lengkung else None,
+            "ujung_berimpit": True if self.ujung_berimpit else None,
+        }
+        if detail:
+            x1, y1, x2, y2 = self.kotak
+            data["sisi"] = _panjang_sisi(self.titik)
+            data["kotak"] = [_r(x1), _r(y1), _r(x2), _r(y2)]
+        return data
+
+
+def _titik_polyline(ent: Any) -> list[tuple[float, float]]:
+    koordinat = ent.Coordinates
+    langkah = 2 if ent.ObjectName == "AcDbPolyline" else 3
+    return [(float(koordinat[i]), float(koordinat[i + 1])) for i in range(0, len(koordinat) - langkah + 1, langkah)]
+
+
+def _buat_poligon(ent: Any) -> Poligon | None:
+    """
+    Ubah entitas menjadi Poligon bila tertutup. Polyline yang tidak ditandai Closed
+    tetapi titik awal dan akhirnya berimpit (umum di data ukur) juga diterima.
+    """
+    if ent.ObjectName not in OBJEK_POLIGON:
+        return None
+    try:
+        tertutup = bool(ent.Closed)
+        titik = _titik_polyline(ent)
+    except Exception:  # noqa: BLE001
+        return None
+    berimpit = len(titik) >= 4 and math.hypot(titik[0][0] - titik[-1][0], titik[0][1] - titik[-1][1]) < 1e-6
+    if berimpit:
+        titik = titik[:-1]
+    if not (tertutup or berimpit) or len(titik) < 3:
+        return None
+    return Poligon(ent, titik, berimpit and not tertutup)
+
+
+def _muat_poligon(doc: Any, layer: str = "") -> list[Poligon]:
+    return [p for ent in _pilih(doc, DXF_POLIGON, layer) if (p := _buat_poligon(ent)) is not None]
+
+
+# ---------------------------------------------------------------------------
+# PDF
+# ---------------------------------------------------------------------------
+
+
+def _baca_teks_pdf(file_pdf: str, halaman: str = "") -> tuple[str, int, list[int]]:
+    jalur = Path(file_pdf.strip().strip('"')).expanduser()
+    if not jalur.is_file():
+        raise GalatAutoCAD(f"File PDF tidak ditemukan: {jalur}")
+    if jalur.suffix.lower() != ".pdf":
+        raise GalatAutoCAD("File harus berekstensi .pdf.")
+    if jalur.stat().st_size > BATAS_UKURAN_PDF:
+        raise GalatAutoCAD("Ukuran PDF melebihi 50 MB.")
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise GalatAutoCAD("Pustaka pypdf belum terpasang. Jalankan: pip install pypdf") from exc
+
+    pembaca = PdfReader(str(jalur))
+    if pembaca.is_encrypted:
+        try:
+            pembaca.decrypt("")
+        except Exception as exc:  # noqa: BLE001
+            raise GalatAutoCAD("PDF terkunci kata sandi dan tidak bisa dibaca.") from exc
+    total = len(pembaca.pages)
+    indeks = _urai_halaman(halaman, total)
+    teks = "\n".join((pembaca.pages[i].extract_text() or "") for i in indeks)
+    return teks, total, indeks
+
+
+# ---------------------------------------------------------------------------
+# Tool: informasi dan pencarian (hanya membaca)
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def info_gambar(tampilkan_layer: bool = False, saring_layer: str = "") -> str:
+    """
+    Cek koneksi ke AutoCAD dan tampilkan nama file DWG aktif beserta jumlah layer.
+
+    Args:
+        tampilkan_layer: True untuk ikut mengirim daftar nama layer (maks. 200).
+        saring_layer: Potongan nama layer untuk menyaring daftar, tidak peka huruf besar/kecil.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (_, doc):
+            nama_layer = [lyr.Name for lyr in doc.Layers]
+            data: dict[str, Any] = {
+                "ok": True,
+                "dwg": doc.Name,
+                "path": doc.FullName or "(belum disimpan)",
+                "jumlah_layer": len(nama_layer),
+            }
+            if tampilkan_layer or saring_layer.strip():
+                kunci = saring_layer.strip().casefold()
+                cocok = [n for n in nama_layer if kunci in n.casefold()]
+                data["layer"] = cocok[:200]
+                data["layer_terpotong"] = True if len(cocok) > 200 else None
+            return data
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def cari_bidang_luas(
+    luas_target: float,
+    toleransi_persen: float = 5.0,
+    layer: str = "",
+    batas: int = 10,
+    detail: bool = False,
+) -> str:
+    """
+    Cari poligon tertutup yang luasnya mendekati luas_target, diurutkan dari selisih terkecil.
+
+    Args:
+        luas_target: Luas acuan dalam satuan DWG (umumnya m2).
+        toleransi_persen: Batas selisih luas dalam persen.
+        layer: Filter layer, mendukung wildcard AutoCAD seperti "BIDANG*".
+        batas: Jumlah kandidat maksimum yang dikirim.
+        detail: True untuk ikut mengirim panjang sisi dan kotak batas tiap kandidat.
+    """
+    if luas_target <= 0:
+        return _json({"ok": False, "pesan": "luas_target harus lebih dari 0."})
+    if toleransi_persen < 0 or batas < 1:
+        return _json({"ok": False, "pesan": "toleransi_persen tidak boleh negatif dan batas minimal 1."})
+
+    minimum = luas_target * (1 - toleransi_persen / 100)
+    maksimum = luas_target * (1 + toleransi_persen / 100)
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (_, doc):
+            cocok = [p for p in _muat_poligon(doc, layer) if minimum <= p.luas <= maksimum]
+            cocok.sort(key=lambda p: abs(p.luas - luas_target))
+            kandidat = []
+            for p in cocok[:batas]:
+                data = p.ringkas(detail)
+                data["selisih_persen"] = _r(abs(p.luas - luas_target) / luas_target * 100, 2)
+                kandidat.append(data)
+            return {
+                "ok": True,
+                "rentang": [_r(minimum, 2), _r(maksimum, 2)],
+                "total": len(cocok),
+                "terpotong": True if len(cocok) > batas else None,
+                "kandidat": kandidat,
+            }
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def cari_bidang_di_titik(x: float, y: float, layer: str = "", detail: bool = False) -> str:
+    """
+    Cari poligon tertutup yang memuat titik (x, y). Hasil diurutkan dari luas terkecil,
+    sehingga bidang paling dalam muncul pertama.
+
+    Args:
+        x: Koordinat X titik.
+        y: Koordinat Y titik.
+        layer: Filter layer, mendukung wildcard AutoCAD.
+        detail: True untuk ikut mengirim panjang sisi dan kotak batas.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (_, doc):
+            cocok = [p for p in _muat_poligon(doc, layer) if p.memuat(x, y)]
+            cocok.sort(key=lambda p: p.luas)
+            return {"ok": True, "total": len(cocok), "bidang": [p.ringkas(detail) for p in cocok[:20]]}
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def cari_teks(kata_kunci: str, layer: str = "", batas: int = 20, beda_huruf: bool = False) -> str:
+    """
+    Cari TEXT, MTEXT, dan atribut blok yang memuat kata kunci, misalnya NIB, nomor hak,
+    nama jalan, atau nama pemilik. Kata kunci berupa nomor dicocokkan per digit, jadi
+    titik atau strip pemisah tidak berpengaruh.
+
+    Args:
+        kata_kunci: Teks atau nomor yang dicari.
+        layer: Filter layer, mendukung wildcard AutoCAD.
+        batas: Jumlah hasil maksimum.
+        beda_huruf: True agar huruf besar dan kecil dibedakan.
+    """
+    if not kata_kunci.strip():
+        return _json({"ok": False, "pesan": "kata_kunci tidak boleh kosong."})
+    if batas < 1:
+        return _json({"ok": False, "pesan": "batas minimal 1."})
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (_, doc):
+            hasil = _kumpulkan_teks(doc, layer, cocok=_pembuat_pencocok(kata_kunci, beda_huruf))
+            return {
+                "ok": True,
+                "total": len(hasil),
+                "terpotong": True if len(hasil) > batas else None,
+                "teks": [_teks_keluaran(t) for t in hasil[:batas]],
+            }
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def teks_sekitar(x: float, y: float, radius: float = 50.0, batas: int = 30) -> str:
+    """
+    Tampilkan teks dan atribut blok dalam radius tertentu dari titik (x, y), diurutkan
+    dari yang terdekat. Berguna untuk memeriksa NIB, nama jalan, atau batas tetangga.
+
+    Args:
+        x: Koordinat X pusat.
+        y: Koordinat Y pusat.
+        radius: Jari-jari pencarian dalam satuan DWG.
+        batas: Jumlah hasil maksimum.
+    """
+    if radius <= 0 or batas < 1:
+        return _json({"ok": False, "pesan": "radius harus lebih dari 0 dan batas minimal 1."})
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (_, doc):
+            # Kotak diperlebar agar atribut blok yang bergeser dari titik sisip bloknya tetap terjangkau.
+            lebar = radius * 2
+            kotak = (x - lebar, y - lebar, x + lebar, y + lebar)
+            hasil = []
+            for t in _kumpulkan_teks(doc, kotak=kotak):
+                jarak = math.hypot(t["x"] - x, t["y"] - y)
+                if jarak <= radius:
+                    hasil.append((jarak, t))
+            hasil.sort(key=lambda item: item[0])
+            return {
+                "ok": True,
+                "total": len(hasil),
+                "terpotong": True if len(hasil) > batas else None,
+                "teks": [_teks_keluaran(t, j) for j, t in hasil[:batas]],
+            }
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def detail_objek(handle: str, sertakan_titik: bool = True) -> str:
+    """
+    Tampilkan properti lengkap sebuah objek: luas, panjang sisi, dan titik sudut untuk
+    polyline; isi atribut untuk blok; isi dan posisi untuk teks.
+
+    Args:
+        handle: Entity Handle objek (heksadesimal).
+        sertakan_titik: False untuk tidak mengirim daftar koordinat titik sudut.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (_, doc):
+            h, ent = _ambil_objek(doc, handle)
+            nama = ent.ObjectName
+            data: dict[str, Any] = {"ok": True, "h": h, "objek": nama, "layer": ent.Layer, "warna": int(ent.Color)}
+            kotak = _kotak_objek(ent)
+            if kotak:
+                data["kotak"] = [_r(v) for v in kotak]
+
+            if nama in OBJEK_POLIGON:
+                titik = _titik_polyline(ent)
+                p = _buat_poligon(ent)
+                data["tertutup"] = p is not None
+                data["panjang"] = _r(ent.Length, 2)
+                if p is not None:
+                    data.update(p.ringkas(detail=True))
+                else:
+                    data["titik"] = len(titik)
+                if sertakan_titik:
+                    data["koordinat"] = [[_r(px), _r(py)] for px, py in (p.titik if p else titik)]
+            elif nama in ("AcDbText", "AcDbMText"):
+                mentah = str(ent.TextString)
+                x, y = _posisi_teks(ent)
+                data["teks"] = _bersihkan_mtext(mentah) if nama == "AcDbMText" else mentah.strip()
+                data["xy"] = [_r(x), _r(y)]
+                data["tinggi"] = _r(ent.Height, 2)
+            elif nama == "AcDbBlockReference":
+                try:
+                    data["blok"] = ent.EffectiveName
+                except Exception:  # noqa: BLE001
+                    data["blok"] = ent.Name
+                if ent.HasAttributes:
+                    data["atribut"] = {a.TagString: str(a.TextString).strip() for a in ent.GetAttributes()}
+            elif nama == "AcDbLine":
+                a, b = ent.StartPoint, ent.EndPoint
+                data["dari"] = [_r(a[0]), _r(a[1])]
+                data["ke"] = [_r(b[0]), _r(b[1])]
+                data["panjang"] = _r(ent.Length, 2)
+            elif nama == "AcDbCircle":
+                c = ent.Center
+                data["pusat"] = [_r(c[0]), _r(c[1])]
+                data["radius"] = _r(ent.Radius)
+                data["luas"] = _r(ent.Area, 2)
+            return data
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def zoom_objek(handle: str, pilih: bool = True, fokus: bool = True) -> str:
+    """
+    Zoom ke objek dan tandai objeknya di layar AutoCAD untuk pemeriksaan visual.
+
+    Args:
+        handle: Entity Handle objek.
+        pilih: True untuk memilih objek sehingga grip-nya tampil.
+        fokus: True untuk membawa jendela AutoCAD ke depan.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (acad, doc):
+            h, ent = _ambil_objek(doc, handle)
+            return {"ok": True, "h": h, "objek": ent.ObjectName, **_zoom_ke(acad, doc, ent, h, pilih, fokus)}
+
+    return _jalankan(_eksekusi)
+
+
+# ---------------------------------------------------------------------------
+# Tool: PDF dan validasi
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def baca_pdf_surat_ukur(file_pdf: str, halaman: str = "", sertakan_teks: bool = False) -> str:
+    """
+    Baca PDF surat ukur atau sertifikat berbasis teks, lalu ambil NIB, luas, nomor
+    surat ukur, nomor hak, dan kandidat panjang sisi. PDF hasil pindai (gambar) tidak
+    punya lapisan teks; untuk file seperti itu, buka PDF-nya langsung di AI client.
+
+    Args:
+        file_pdf: Path lengkap file PDF.
+        halaman: Halaman yang dibaca, contoh "1" atau "1-3,5". Kosong berarti semua.
+        sertakan_teks: True untuk ikut mengirim teks mentah (maks. 3000 karakter).
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        teks, total, indeks = _baca_teks_pdf(file_pdf, halaman)
+        if len(teks.strip()) < 20:
+            return {
+                "ok": False,
+                "pesan": (
+                    "PDF ini tidak memiliki lapisan teks, kemungkinan hasil pindai. "
+                    "Buka file PDF langsung di AI client untuk dibaca sebagai gambar, "
+                    "lalu isi nilai luas dan NIB secara manual ke validasi_bidang."
+                ),
+                "jumlah_halaman": total,
+            }
+        data: dict[str, Any] = {
+            "ok": True,
+            "jumlah_halaman": total,
+            "halaman_dibaca": [i + 1 for i in indeks],
+            **_urai_surat_ukur(teks),
+            "catatan": "Hasil ekstraksi pola teks. Periksa ulang sebelum dijadikan acuan.",
+        }
+        if sertakan_teks:
+            data["teks"] = teks[:3000]
+            data["teks_terpotong"] = True if len(teks) > 3000 else None
+        return data
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def validasi_bidang(
+    kata_kunci: str = "",
+    luas_target: float = 0.0,
+    toleransi_persen: float = 2.0,
+    panjang_sisi: list[float] | None = None,
+    toleransi_sisi: float = 0.5,
+    file_pdf: str = "",
+    layer_bidang: str = "",
+    zoom: bool = True,
+) -> str:
+    """
+    Validasi satu bidang dalam sekali panggilan: cari teks NIB/kata kunci (termasuk
+    atribut blok), temukan poligon yang memuatnya, lalu bandingkan luas dan panjang
+    sisi dengan dokumen. Bila teks tidak ditemukan, kandidat dicari berdasarkan luas.
+
+    Args:
+        kata_kunci: NIB, nomor hak, atau teks penanda bidang. Diambil dari PDF bila kosong.
+        luas_target: Luas menurut dokumen (m2). Diambil dari PDF bila 0.
+        toleransi_persen: Batas selisih luas yang masih dianggap sesuai.
+        panjang_sisi: Panjang sisi menurut dokumen (m), urutan bebas.
+        toleransi_sisi: Batas selisih per sisi dalam meter.
+        file_pdf: Opsional. PDF surat ukur/sertifikat sebagai sumber NIB dan luas.
+        layer_bidang: Filter layer poligon bidang, mendukung wildcard AutoCAD.
+        zoom: True untuk zoom ke bidang terbaik setelah validasi.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        kunci = kata_kunci.strip()
+        luas = float(luas_target or 0)
+        catatan: list[str] = []
+        sumber: dict[str, Any] = {}
+
+        if file_pdf.strip():
+            teks_pdf, _, _ = _baca_teks_pdf(file_pdf)
+            if len(teks_pdf.strip()) < 20:
+                catatan.append("PDF tidak memiliki lapisan teks, data PDF diabaikan.")
+            else:
+                hasil_pdf = _urai_surat_ukur(teks_pdf)
+                if not kunci and hasil_pdf["nib"]:
+                    kunci = hasil_pdf["nib"][0]
+                    sumber["nib_dari_pdf"] = kunci
+                if luas <= 0 and hasil_pdf["luas_m2"]:
+                    luas = hasil_pdf["luas_m2"][0]
+                    sumber["luas_dari_pdf"] = luas
+                if len(hasil_pdf["nib"]) > 1 or len(hasil_pdf["luas_m2"]) > 1:
+                    catatan.append("PDF memuat lebih dari satu NIB atau luas; yang pertama dipakai.")
+
+        if not kunci and luas <= 0:
+            raise GalatAutoCAD("Isi kata_kunci atau luas_target, atau berikan file_pdf yang berisi NIB/luas.")
+
+        with sesi_autocad() as (acad, doc):
+            poligon = _muat_poligon(doc, layer_bidang)
+            kandidat: list[tuple[Poligon, dict[str, Any] | None]] = []
+
+            if kunci:
+                teks_cocok = _kumpulkan_teks(doc, cocok=_pembuat_pencocok(kunci))
+                for t in teks_cocok[:10]:
+                    memuat = sorted((p for p in poligon if p.memuat(t["x"], t["y"])), key=lambda p: p.luas)
+                    if memuat and all(memuat[0] is not k[0] for k in kandidat):
+                        kandidat.append((memuat[0], t))
+                if not teks_cocok:
+                    catatan.append(f"Teks '{kunci}' tidak ditemukan di DWG.")
+                elif not kandidat:
+                    catatan.append("Teks ditemukan, tetapi tidak berada di dalam poligon tertutup mana pun.")
+
+            if not kandidat and luas > 0:
+                rentang = max(toleransi_persen, 5.0) / 100
+                dekat = sorted(
+                    (p for p in poligon if abs(p.luas - luas) <= luas * rentang),
+                    key=lambda p: abs(p.luas - luas),
+                )
+                kandidat = [(p, None) for p in dekat[:5]]
+                if kandidat:
+                    catatan.append("Kandidat dicari berdasarkan luas karena tidak ada teks penanda yang cocok.")
+
+            if not kandidat:
+                return {
+                    "ok": True,
+                    "hasil": "tidak_ditemukan",
+                    "kata_kunci": kunci or None,
+                    "luas_target": luas or None,
+                    "sumber": sumber,
+                    "catatan": catatan,
+                }
+
+            penilaian = []
+            for p, t in kandidat:
+                nilai: dict[str, Any] = p.ringkas()
+                lolos = True
+                if t is not None:
+                    nilai["penanda"] = {"h": t["h"], "teks": t["teks"]}
+                if luas > 0:
+                    selisih = p.luas - luas
+                    nilai["selisih_luas"] = _r(selisih, 2)
+                    nilai["selisih_persen"] = _r(abs(selisih) / luas * 100, 2)
+                    lolos = lolos and abs(selisih) / luas * 100 <= toleransi_persen
+                if panjang_sisi:
+                    cek = _cocokkan_sisi(panjang_sisi, _panjang_sisi(p.titik), toleransi_sisi)
+                    nilai["cek_sisi"] = cek
+                    lolos = lolos and cek["lolos"]
+                    if p.lengkung:
+                        catatan.append(f"Bidang {p.h} memiliki segmen lengkung; panjang sisi dihitung sebagai garis lurus.")
+                nilai["sesuai"] = lolos
+                penilaian.append(nilai)
+
+            penilaian.sort(key=lambda n: (not n["sesuai"], n.get("selisih_persen", 0)))
+            terbaik = penilaian[0]
+            if zoom:
+                _, ent = _ambil_objek(doc, terbaik["h"])
+                _zoom_ke(acad, doc, ent, terbaik["h"], pilih=True, fokus=True)
+
+            return {
+                "ok": True,
+                "hasil": "sesuai" if terbaik["sesuai"] else "tidak_sesuai",
+                "kata_kunci": kunci or None,
+                "luas_target": luas or None,
+                "toleransi_persen": toleransi_persen,
+                "sumber": sumber,
+                "bidang": terbaik,
+                "kandidat_lain": [n["h"] for n in penilaian[1:]],
+                "catatan": _unik(catatan),
+            }
+
+    return _jalankan(_eksekusi)
+
+
+# ---------------------------------------------------------------------------
+# Tool: mengubah gambar
+# ---------------------------------------------------------------------------
+
+
+def _atur_gaya(doc: Any, ent: Any, layer: str = "", warna: int | None = None) -> None:
+    target = layer.strip()
+    if target:
+        try:
+            doc.Layers.Item(target)
+        except pywintypes.com_error:
+            doc.Layers.Add(target)
+        ent.Layer = target
+    if warna is not None:
+        ent.Color = int(warna)
+
+
+@mcp.tool(annotations=UBAH, structured_output=False)
+def gambar(
+    jenis: Literal["polyline", "garis", "lingkaran", "teks"],
+    titik: list[list[float]],
+    tertutup: bool = True,
+    radius: float = 0.0,
+    isi_teks: str = "",
+    tinggi_teks: float = 2.5,
+    rotasi_derajat: float = 0.0,
+    layer: str = "",
+    warna: int | None = None,
+    fokus: bool = False,
+) -> str:
+    """
+    Gambar objek baru di ModelSpace. Seluruh penambahan masuk satu langkah Undo.
+
+    Args:
+        jenis: "polyline" (min. 2 titik, 3 bila tertutup), "garis" (2 titik),
+            "lingkaran" (1 titik pusat + radius), atau "teks" (1 titik + isi_teks).
+        titik: Daftar koordinat [[x, y], ...].
+        tertutup: Khusus polyline, True untuk menutup poligon.
+        radius: Khusus lingkaran.
+        isi_teks: Khusus teks.
+        tinggi_teks: Khusus teks.
+        rotasi_derajat: Khusus teks.
+        layer: Layer tujuan, dibuat otomatis bila belum ada.
+        warna: Kode ACI (1 merah, 2 kuning, 3 hijau, 5 biru, 7 putih).
+        fokus: True untuk membawa jendela AutoCAD ke depan.
+    """
+    try:
+        _cek_warna(warna)
+        if any(len(t) < 2 for t in titik):
+            raise GalatAutoCAD("Setiap titik harus berisi minimal [x, y].")
+        perlu = {"polyline": 3 if tertutup else 2, "garis": 2, "lingkaran": 1, "teks": 1}[jenis]
+        if len(titik) < perlu:
+            raise GalatAutoCAD(f"Jenis '{jenis}' memerlukan minimal {perlu} titik.")
+        if jenis == "lingkaran" and radius <= 0:
+            raise GalatAutoCAD("Radius lingkaran harus lebih dari 0.")
+        if jenis == "teks" and (not isi_teks.strip() or tinggi_teks <= 0):
+            raise GalatAutoCAD("Teks memerlukan isi_teks dan tinggi_teks lebih dari 0.")
+    except GalatAutoCAD as exc:
+        return _json({"ok": False, "pesan": str(exc)})
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (acad, doc):
+            ms = doc.ModelSpace
+            with tanda_undo(doc):
+                if jenis == "polyline":
+                    datar = [float(v) for t in titik for v in (t[0], t[1])]
+                    ent = ms.AddLightWeightPolyline(
+                        win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, datar)
+                    )
+                    if tertutup:
+                        try:
+                            ent.Closed = True
+                        except AttributeError:
+                            # Sebagian dispatch COM dinamis menolak set Closed; tutup dengan titik akhir = titik awal.
+                            ent.AddVertex(
+                                len(titik),
+                                win32com.client.VARIANT(
+                                    pythoncom.VT_ARRAY | pythoncom.VT_R8, [float(titik[0][0]), float(titik[0][1])]
+                                ),
+                            )
+                elif jenis == "garis":
+                    ent = ms.AddLine(_varian_titik(*titik[0][:2]), _varian_titik(*titik[1][:2]))
+                elif jenis == "lingkaran":
+                    ent = ms.AddCircle(_varian_titik(*titik[0][:2]), float(radius))
+                else:
+                    ent = ms.AddText(isi_teks, _varian_titik(*titik[0][:2]), float(tinggi_teks))
+                    if rotasi_derajat:
+                        ent.Rotation = math.radians(rotasi_derajat)
+                _atur_gaya(doc, ent, layer, warna)
+                ent.Update()
+            if fokus:
+                _fokus_jendela(acad)
+
+            data: dict[str, Any] = {"ok": True, "h": ent.Handle, "objek": ent.ObjectName, "layer": ent.Layer}
+            if jenis == "polyline":
+                data["luas"] = _r(ent.Area, 2) if tertutup else None
+                data["panjang"] = _r(ent.Length, 2)
+            elif jenis == "garis":
+                data["panjang"] = _r(ent.Length, 2)
+            elif jenis == "lingkaran":
+                data["luas"] = _r(ent.Area, 2)
+            return data
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=UBAH, structured_output=False)
+def geser_objek(handle: str, dx: float, dy: float, konfirmasi: bool = False) -> str:
+    """
+    Geser objek sejauh (dx, dy). Tanpa konfirmasi=True, tool hanya menampilkan pratinjau
+    agar data bidang tidak bergeser tanpa sengaja.
+
+    Args:
+        handle: Entity Handle objek.
+        dx: Pergeseran sumbu X dalam satuan DWG.
+        dy: Pergeseran sumbu Y dalam satuan DWG.
+        konfirmasi: True untuk benar-benar menggeser.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (_, doc):
+            h, ent = _ambil_objek(doc, handle)
+            data = {"h": h, "objek": ent.ObjectName, "layer": ent.Layer, "geser": [dx, dy]}
+            if not konfirmasi:
+                return {"ok": True, "pratinjau": True, **data, "pesan": "Belum digeser. Ulangi dengan konfirmasi=True."}
+            with tanda_undo(doc):
+                ent.Move(_varian_titik(0, 0), _varian_titik(dx, dy))
+                ent.Update()
+            return {"ok": True, **data}
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=UBAH, structured_output=False)
+def ubah_gaya_objek(handle: str, layer: str = "", warna: int | None = None) -> str:
+    """
+    Ubah layer dan/atau warna objek, misalnya untuk menandai hasil validasi
+    (3 hijau untuk sesuai, 1 merah untuk perlu diperiksa).
+
+    Args:
+        handle: Entity Handle objek.
+        layer: Layer tujuan, dibuat otomatis bila belum ada.
+        warna: Kode ACI 0 sampai 256.
+    """
+    if not layer.strip() and warna is None:
+        return _json({"ok": False, "pesan": "Isi minimal salah satu: layer atau warna."})
+
+    def _eksekusi() -> dict[str, Any]:
+        _cek_warna(warna)
+        with sesi_autocad() as (_, doc):
+            h, ent = _ambil_objek(doc, handle)
+            with tanda_undo(doc):
+                _atur_gaya(doc, ent, layer, warna)
+                ent.Update()
+            return {"ok": True, "h": h, "layer": ent.Layer, "warna": int(ent.Color)}
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=HAPUS, structured_output=False)
+def hapus_objek(handle: str, konfirmasi: bool = False) -> str:
+    """
+    Hapus objek. Tanpa konfirmasi=True, tool hanya menampilkan objek yang akan dihapus.
+    Penghapusan masih bisa dibatalkan dengan Ctrl+Z di AutoCAD.
+
+    Args:
+        handle: Entity Handle objek.
+        konfirmasi: True untuk benar-benar menghapus.
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        with sesi_autocad() as (_, doc):
+            h, ent = _ambil_objek(doc, handle)
+            data = {"h": h, "objek": ent.ObjectName, "layer": ent.Layer}
+            if not konfirmasi:
+                return {"ok": True, "pratinjau": True, **data, "pesan": "Belum dihapus. Ulangi dengan konfirmasi=True."}
+            with tanda_undo(doc):
+                ent.Delete()
+            doc.Regen(0)  # 0 = viewport aktif saja
+            return {"ok": True, "dihapus": True, **data}
+
+    return _jalankan(_eksekusi)
+
+
+# ---------------------------------------------------------------------------
+# Konversi koordinat TM-3 / UTM <-> WGS84 (tanpa pustaka eksternal)
+# ---------------------------------------------------------------------------
+
+WGS84_A = 6378137.0
+WGS84_F = 1.0 / 298.257223563
+WGS84_E2 = 2.0 * WGS84_F - WGS84_F * WGS84_F
+WGS84_EP2 = WGS84_E2 / (1.0 - WGS84_E2)
+
+
+def _urai_sistem_koordinat(kode: str) -> tuple[str, float, float, float, float]:
+    """
+    Urai kode sistem koordinat Indonesia menjadi (nama, lon0_deg, k0, fe, fn).
+    Mendukung:
+    - TM-3 Indonesia: "TM3-49.2", "49.2", "EPSG:23830".."EPSG:23845"
+    - UTM WGS84: "UTM-49S", "49S", "49N", "EPSG:32746".."32754", "EPSG:32646".."32654"
+    """
+    s = kode.strip().upper().replace(" ", "")
+    if not s:
+        raise GalatAutoCAD("sistem_koordinat harus diisi, misalnya 'TM3-49.2' atau 'UTM-49S'.")
+
+    if s.startswith("EPSG:"):
+        try:
+            epsg = int(s[5:])
+        except ValueError as exc:
+            raise GalatAutoCAD(f"Kode EPSG tidak valid: '{kode}'.") from exc
+        if 23830 <= epsg <= 23845:
+            idx = epsg - 23830
+            lon0 = 94.5 + idx * 3.0
+            zona = f"{46 + (idx + 1) // 2}.{(idx + 1) % 2 + 1}"
+            return (f"TM3-{zona} (EPSG:{epsg})", lon0, 0.9999, 200000.0, 1500000.0)
+        if 32701 <= epsg <= 32760:
+            z = epsg - 32700
+            return (f"UTM-{z}S (EPSG:{epsg})", (z - 1) * 6.0 - 177.0, 0.9996, 500000.0, 10000000.0)
+        if 32601 <= epsg <= 32660:
+            z = epsg - 32600
+            return (f"UTM-{z}N (EPSG:{epsg})", (z - 1) * 6.0 - 177.0, 0.9996, 500000.0, 0.0)
+        raise GalatAutoCAD(f"EPSG:{epsg} belum didukung. Gunakan TM-3 (23830-23845) atau UTM WGS84.")
+
+    m_tm3 = re.fullmatch(r"(?:TM3[-_]?)?(\d{2})\.([12])", s)
+    if m_tm3:
+        z_utm, belahan = int(m_tm3.group(1)), int(m_tm3.group(2))
+        if not 46 <= z_utm <= 54:
+            raise GalatAutoCAD("Zona TM-3 Indonesia berada di rentang 46.2 sampai 54.1.")
+        lon0 = (z_utm * 6.0 - 183.0) + (-1.5 if belahan == 1 else 1.5)
+        return (f"TM3-{z_utm}.{belahan}", lon0, 0.9999, 200000.0, 1500000.0)
+
+    m_utm = re.fullmatch(r"(?:UTM[-_]?)?(\d{1,2})([NS])", s)
+    if m_utm:
+        z, hemi = int(m_utm.group(1)), m_utm.group(2)
+        if not 1 <= z <= 60:
+            raise GalatAutoCAD("Zona UTM harus 1 sampai 60.")
+        fn = 10000000.0 if hemi == "S" else 0.0
+        return (f"UTM-{z}{hemi}", (z - 1) * 6.0 - 177.0, 0.9996, 500000.0, fn)
+
+    raise GalatAutoCAD(
+        f"Format sistem_koordinat '{kode}' tidak dikenal. Contoh: 'TM3-49.2', 'UTM-49S', 'EPSG:23836', atau 'EPSG:32749'."
+    )
+
+
+def _meridian_arc(lat_rad: float) -> float:
+    e2 = WGS84_E2
+    e4 = e2 * e2
+    e6 = e4 * e2
+    return WGS84_A * (
+        (1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0) * lat_rad
+        - (3.0 * e2 / 8.0 + 3.0 * e4 / 32.0 + 45.0 * e6 / 1024.0) * math.sin(2.0 * lat_rad)
+        + (15.0 * e4 / 256.0 + 45.0 * e6 / 1024.0) * math.sin(4.0 * lat_rad)
+        - (35.0 * e6 / 3072.0) * math.sin(6.0 * lat_rad)
+    )
+
+
+def _wgs84_ke_tm(lat: float, lon: float, lon0_deg: float, k0: float, fe: float, fn: float) -> tuple[float, float]:
+    """Konversi (lat, lon) derajat WGS84 ke koordinat planar (x, y) meter."""
+    phi = math.radians(lat)
+    lam = math.radians(lon)
+    lam0 = math.radians(lon0_deg)
+
+    sin_p, cos_p, tan_p = math.sin(phi), math.cos(phi), math.tan(phi)
+    n = WGS84_A / math.sqrt(1.0 - WGS84_E2 * sin_p * sin_p)
+    t = tan_p * tan_p
+    c = WGS84_EP2 * cos_p * cos_p
+    a_val = cos_p * (lam - lam0)
+    m = _meridian_arc(phi)
+
+    x = fe + k0 * n * (
+        a_val
+        + (1.0 - t + c) * (a_val**3) / 6.0
+        + (5.0 - 18.0 * t + t * t + 72.0 * c - 58.0 * WGS84_EP2) * (a_val**5) / 120.0
+    )
+    y = fn + k0 * (
+        m
+        + n
+        * tan_p
+        * (
+            a_val * a_val / 2.0
+            + (5.0 - t + 9.0 * c + 4.0 * c * c) * (a_val**4) / 24.0
+            + (61.0 - 58.0 * t + t * t + 600.0 * c - 330.0 * WGS84_EP2) * (a_val**6) / 720.0
+        )
+    )
+    return (x, y)
+
+
+def _tm_ke_wgs84(x: float, y: float, lon0_deg: float, k0: float, fe: float, fn: float) -> tuple[float, float]:
+    """Konversi koordinat planar (x, y) meter ke (lat, lon) derajat WGS84."""
+    e1 = (1.0 - math.sqrt(1.0 - WGS84_E2)) / (1.0 + math.sqrt(1.0 - WGS84_E2))
+    m = (y - fn) / k0
+    mu = m / (WGS84_A * (1.0 - WGS84_E2 / 4.0 - 3.0 * (WGS84_E2**2) / 64.0 - 5.0 * (WGS84_E2**3) / 256.0))
+
+    phi1 = (
+        mu
+        + (3.0 * e1 / 2.0 - 27.0 * (e1**3) / 32.0) * math.sin(2.0 * mu)
+        + (21.0 * (e1**2) / 16.0 - 55.0 * (e1**4) / 32.0) * math.sin(4.0 * mu)
+        + (151.0 * (e1**3) / 96.0) * math.sin(6.0 * mu)
+        + (1097.0 * (e1**4) / 512.0) * math.sin(8.0 * mu)
+    )
+
+    sin1, cos1, tan1 = math.sin(phi1), math.cos(phi1), math.tan(phi1)
+    n1 = WGS84_A / math.sqrt(1.0 - WGS84_E2 * sin1 * sin1)
+    r1 = WGS84_A * (1.0 - WGS84_E2) / ((1.0 - WGS84_E2 * sin1 * sin1) ** 1.5)
+    t1 = tan1 * tan1
+    c1 = WGS84_EP2 * cos1 * cos1
+    d = (x - fe) / (n1 * k0)
+
+    lat_rad = phi1 - (n1 * tan1 / r1) * (
+        d * d / 2.0
+        - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1 - 9.0 * WGS84_EP2) * (d**4) / 24.0
+        + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1 * t1 - 252.0 * WGS84_EP2 - 3.0 * c1 * c1) * (d**6) / 720.0
+    )
+    lon_rad = math.radians(lon0_deg) + (
+        d
+        - (1.0 + 2.0 * t1 + c1) * (d**3) / 6.0
+        + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1 * c1 + 8.0 * WGS84_EP2 + 24.0 * t1 * t1) * (d**5) / 120.0
+    ) / cos1
+    return (math.degrees(lat_rad), math.degrees(lon_rad))
+
+
+# ---------------------------------------------------------------------------
+# Klien HTTP ringan untuk API geospasial publik
+# ---------------------------------------------------------------------------
+
+
+def _http_json(url: str, params: dict[str, Any] | None = None, timeout: int = BATAS_HTTP_DETIK) -> Any:
+    """Ambil JSON dari API publik lewat HTTPS/HTTP dengan batas waktu singkat."""
+    full_url = url if not params else f"{url}?{urllib.parse.urlencode(params)}"
+    parsed = urllib.parse.urlparse(full_url)
+    if parsed.scheme not in ("http", "https"):
+        raise GalatAutoCAD("URL layanan harus memakai skema http atau https.")
+    req = urllib.request.Request(
+        full_url,
+        headers={"User-Agent": "mcp-autocad-map3d/1.0 (referensi bidang tanah)"},
+    )
+    ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _query_arcgis_titik(layer_url: str, lat: float, lon: float) -> dict[str, Any]:
+    """Query satu layer ArcGIS REST (MapServer/<id> atau FeatureServer/<id>) pada titik (lat, lon)."""
+    base = layer_url.strip().rstrip("/")
+    if not base.endswith("/query"):
+        base = f"{base}/query"
+    try:
+        data = _http_json(
+            base,
+            {
+                "geometry": f"{lon},{lat}",
+                "geometryType": "esriGeometryPoint",
+                "inSR": 4326,
+                "spatialRel": "esriSpatialRelIntersects",
+                "outFields": "*",
+                "returnGeometry": "false",
+                "f": "json",
+            },
+        )
+        if "error" in data:
+            return {"ok": False, "galat": data["error"].get("message", "galat ArcGIS")}
+        fitur = [f.get("attributes", {}) for f in data.get("features", [])[:5]]
+        return {"ok": True, "jumlah": len(data.get("features", [])), "fitur": fitur}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "galat": str(exc)}
+
+
+def _reverse_geocode_osm(lat: float, lon: float) -> dict[str, Any]:
+    try:
+        data = _http_json(
+            "https://nominatim.openstreetmap.org/reverse",
+            {"lat": lat, "lon": lon, "format": "jsonv2", "zoom": 18, "addressdetails": 1},
+        )
+        if "error" in data:
+            return {"ok": False, "galat": data["error"]}
+        adr = data.get("address", {})
+        return {
+            "ok": True,
+            "alamat": data.get("display_name"),
+            "desa": adr.get("village") or adr.get("suburb") or adr.get("hamlet"),
+            "kecamatan": adr.get("city_district") or adr.get("district") or adr.get("municipality"),
+            "kabupaten": adr.get("county") or adr.get("city"),
+            "provinsi": adr.get("state"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "galat": str(exc)}
+
+
+def _tautan_peta(lat: float, lon: float) -> dict[str, str]:
+    return {
+        "bhumi": f"https://bhumi.atrbpn.go.id/peta?lat={lat:.6f}&lng={lon:.6f}&zoom=18",
+        "google_maps": f"https://www.google.com/maps?q={lat:.6f},{lon:.6f}",
+        "osm": f"https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}#map=18/{lat:.6f}/{lon:.6f}",
+    }
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def konversi_koordinat(
+    sistem_koordinat: str,
+    x: float | None = None,
+    y: float | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
+) -> str:
+    """
+    Konversi koordinat antara sistem proyeksi DWG (TM-3 Indonesia atau UTM WGS84)
+    dan koordinat geografis WGS84 (lintang/bujur). Isi (x, y) untuk ke WGS84, atau
+    isi (lat, lon) untuk ke koordinat DWG.
+
+    Args:
+        sistem_koordinat: Contoh "TM3-49.2", "UTM-49S", "EPSG:23836", atau "EPSG:32749".
+        x: Easting DWG dalam meter (jika mengonversi ke WGS84).
+        y: Northing DWG dalam meter (jika mengonversi ke WGS84).
+        lat: Lintang WGS84 derajat desimal, mis. -7.15 (jika mengonversi ke DWG).
+        lon: Bujur WGS84 derajat desimal, mis. 111.88 (jika mengonversi ke DWG).
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        nama, lon0, k0, fe, fn = _urai_sistem_koordinat(sistem_koordinat)
+        if x is not None and y is not None:
+            o_lat, o_lon = _tm_ke_wgs84(float(x), float(y), lon0, k0, fe, fn)
+            return {
+                "ok": True,
+                "sistem": nama,
+                "dwg": [_r(x), _r(y)],
+                "wgs84": [round(o_lat, 7), round(o_lon, 7)],
+                "tautan": _tautan_peta(o_lat, o_lon),
+            }
+        if lat is not None and lon is not None:
+            o_x, o_y = _wgs84_ke_tm(float(lat), float(lon), lon0, k0, fe, fn)
+            return {
+                "ok": True,
+                "sistem": nama,
+                "wgs84": [round(float(lat), 7), round(float(lon), 7)],
+                "dwg": [_r(o_x), _r(o_y)],
+            }
+        raise GalatAutoCAD("Isi pasangan (x, y) atau pasangan (lat, lon).")
+
+    return _jalankan(_eksekusi)
+
+
+@mcp.tool(annotations=BACA, structured_output=False)
+def cek_referensi_spasial(
+    aksi: Literal["cek_titik", "cari_lokasi", "katalog"] = "cek_titik",
+    handle: str = "",
+    x: float | None = None,
+    y: float | None = None,
+    sistem_koordinat: str = "",
+    lat: float | None = None,
+    lon: float | None = None,
+    kata_kunci: str = "",
+    url_arcgis: str = "",
+    cek_esdm: bool = True,
+) -> str:
+    """
+    Cek lokasi bidang tanah terhadap layanan geospasial publik Indonesia dan buat
+    tautan langsung ke BHUMI ATR/BPN, Google Maps, dan OpenStreetMap.
+
+    Args:
+        aksi: "cek_titik" (cek wilayah & overlay ESDM/ArcGIS), "cari_lokasi" (cari alamat
+            lewat OSM Nominatim), atau "katalog" (daftar portal & API yang tersedia).
+        handle: Opsional. Ambil titik pusat objek DWG ini (wajib isi sistem_koordinat).
+        x: Koordinat X DWG jika tidak memakai handle/lat-lon (wajib isi sistem_koordinat).
+        y: Koordinat Y DWG jika tidak memakai handle/lat-lon (wajib isi sistem_koordinat).
+        sistem_koordinat: Sistem koordinat DWG, mis. "TM3-49.2", "UTM-49S", "EPSG:23836".
+        lat: Lintang WGS84 jika sudah diketahui langsung.
+        lon: Bujur WGS84 jika sudah diketahui langsung.
+        kata_kunci: Alamat/desa/kecamatan untuk aksi="cari_lokasi".
+        url_arcgis: Opsional. URL layer ArcGIS REST (.../MapServer/0) untuk ikut di-query.
+        cek_esdm: True untuk ikut mengecek layer ESDM (air tanah, karst, KRB gunung api).
+    """
+
+    def _eksekusi() -> dict[str, Any]:
+        if aksi == "katalog":
+            return {"ok": True, "katalog": KATALOG_GEOSPASIAL}
+
+        if aksi == "cari_lokasi":
+            kunci = kata_kunci.strip()
+            if not kunci:
+                raise GalatAutoCAD("Isi kata_kunci untuk mencari lokasi.")
+            hasil = _http_json(
+                "https://nominatim.openstreetmap.org/search",
+                {"q": kunci, "format": "jsonv2", "limit": 5, "countrycodes": "id"},
+            )
+            sistem_info = _urai_sistem_koordinat(sistem_koordinat) if sistem_koordinat.strip() else None
+            lokasi = []
+            for item in hasil:
+                i_lat, i_lon = float(item["lat"]), float(item["lon"])
+                baris: dict[str, Any] = {
+                    "nama": item.get("display_name"),
+                    "wgs84": [round(i_lat, 7), round(i_lon, 7)],
+                }
+                if sistem_info:
+                    ox, oy = _wgs84_ke_tm(i_lat, i_lon, *sistem_info[1:])
+                    baris["dwg"] = [_r(ox), _r(oy)]
+                lokasi.append(baris)
+            return {"ok": True, "kata_kunci": kunci, "sistem": sistem_info[0] if sistem_info else None, "lokasi": lokasi}
+
+        # aksi == "cek_titik"
+        dwg_xy: list[float] | None = None
+        if lat is not None and lon is not None:
+            t_lat, t_lon = float(lat), float(lon)
+        else:
+            if not sistem_koordinat.strip():
+                raise GalatAutoCAD(
+                    "Isi sistem_koordinat (mis. 'TM3-49.2' atau 'UTM-49S') agar koordinat DWG bisa diubah ke WGS84."
+                )
+            _, lon0, k0, fe, fn = _urai_sistem_koordinat(sistem_koordinat)
+            if handle.strip():
+                with sesi_autocad() as (_, doc):
+                    _, ent = _ambil_objek(doc, handle)
+                    p = _buat_poligon(ent)
+                    if p is not None:
+                        px, py = _pusat_poligon(p.titik)
+                    else:
+                        kotak = _kotak_objek(ent)
+                        if kotak is None:
+                            raise GalatAutoCAD("Gagal membaca koordinat objek.")
+                        px, py = (kotak[0] + kotak[2]) / 2.0, (kotak[1] + kotak[3]) / 2.0
+            elif x is not None and y is not None:
+                px, py = float(x), float(y)
+            else:
+                raise GalatAutoCAD("Isi handle, (x, y), atau (lat, lon).")
+            dwg_xy = [_r(px), _r(py)]
+            t_lat, t_lon = _tm_ke_wgs84(px, py, lon0, k0, fe, fn)
+
+        tugas: dict[str, Callable[[], dict[str, Any]]] = {
+            "wilayah": lambda: _reverse_geocode_osm(t_lat, t_lon),
+        }
+        if cek_esdm:
+            for kunci_esdm in ("esdm_air_tanah", "esdm_karst", "esdm_krb_gunung"):
+                url_layanan = KATALOG_GEOSPASIAL[kunci_esdm]["url"]
+                tugas[kunci_esdm] = lambda u=url_layanan: _query_arcgis_titik(u, t_lat, t_lon)
+        if url_arcgis.strip():
+            tugas["arcgis_kustom"] = lambda: _query_arcgis_titik(url_arcgis, t_lat, t_lon)
+
+        hasil_cek: dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=len(tugas)) as pool:
+            futures = {nama: pool.submit(fn) for nama, fn in tugas.items()}
+            for nama, fut in futures.items():
+                hasil_cek[nama] = fut.result()
+
+        esdm_ringkas = {
+            k: hasil_cek.pop(k)
+            for k in ("esdm_air_tanah", "esdm_karst", "esdm_krb_gunung")
+            if k in hasil_cek
+        }
+        return {
+            "ok": True,
+            "dwg": dwg_xy,
+            "wgs84": [round(t_lat, 7), round(t_lon, 7)],
+            "wilayah": hasil_cek.get("wilayah"),
+            "esdm": esdm_ringkas or None,
+            "arcgis_kustom": hasil_cek.get("arcgis_kustom"),
+            "tautan": _tautan_peta(t_lat, t_lon),
+        }
+
+    return _jalankan(_eksekusi)
+
+
+if __name__ == "__main__":
+    mcp.run()
